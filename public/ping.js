@@ -23,6 +23,12 @@
       this.ctx = null;
     }
 
+    reset() {
+      this.refs = {};
+      this.warnState = {};
+      this.alarmState = {};
+    }
+
     push(entry) {
       this.log.unshift({ at: Date.now(), ...entry });
       this.log = this.log.slice(0, 60);
@@ -112,8 +118,9 @@
       });
     }
 
-    async consider(settings, symbol, price, alerts) {
+    async consider(settings, symbol, price, alerts, basis = "mark") {
       if (!Number.isFinite(price) || price <= 0) return;
+      const tag = String(basis || "mark").toLowerCase();
       const prev = this.refs[symbol];
       if (prev == null) {
         this.refs[symbol] = price;
@@ -123,8 +130,8 @@
           const dir = move > 0 ? "up" : "down";
           await this.emit(settings, {
             kind: "move",
-            title: `${symbol} ${dir} ${Math.abs(move).toFixed(2)}%`,
-            body: `${symbol} printed ${price} after a ${move.toFixed(2)}% move.`,
+            title: `${symbol} ${dir} ${Math.abs(move).toFixed(2)}% · ${tag}`,
+            body: `${symbol} ${tag} printed ${price} after a ${move.toFixed(2)}% move.`,
             symbol,
             price,
           });
@@ -143,8 +150,8 @@
         if (settings.onWarning && inZone && !this.warnState[key]) {
           await this.emit(settings, {
             kind: "warning",
-            title: `${symbol} entered the warning zone`,
-            body: `${symbol} is ${room.toFixed(2)}% from ${alert.direction} ${alert.trigger}.`,
+            title: `${symbol} entered the warning zone · ${tag}`,
+            body: `${symbol} ${tag} is ${room.toFixed(2)}% from ${alert.direction} ${alert.trigger}.`,
             symbol,
             price,
           });
@@ -154,8 +161,8 @@
         if (settings.onAlarm && view.alarm && !this.alarmState[key]) {
           await this.emit(settings, {
             kind: "alarm",
-            title: `${symbol} alarm triggered`,
-            body: `${symbol} ${price} crossed ${alert.direction} ${alert.trigger}.`,
+            title: `${symbol} alarm triggered · ${tag}`,
+            body: `${symbol} ${tag} ${price} crossed ${alert.direction} ${alert.trigger}.`,
             symbol,
             price,
           });

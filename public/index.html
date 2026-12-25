@@ -39,17 +39,18 @@
       <section class="band">
         <div class="rail">
           <h2>live tape</h2>
-          <p class="rail-copy">public perp prints, refreshed every few seconds. the sparkline is the recent heartbeat, with your trigger drawn across it.</p>
+          <p class="rail-copy">public perp marks by default, refreshed every few seconds. switch to mid or last if you want the book. the sparkline is the recent heartbeat, with your trigger drawn across it.</p>
         </div>
         <div class="stage">
           <div class="tape-head">
             <div>
-              <p class="kicker" id="sourceKicker">hyperliquid perp</p>
+              <p class="kicker" id="sourceKicker">hyperliquid perp · mark</p>
               <h3 id="heroSymbol">BTC</h3>
             </div>
             <div class="readout">
               <p class="hero-price" id="heroPrice">—</p>
               <p class="tick-delta" id="tickDelta">waiting</p>
+              <p class="basis-note" id="basisNote" hidden></p>
             </div>
           </div>
           <div class="scope">
@@ -72,6 +73,10 @@
           <div class="tabs source-row">
             <button class="tab active" data-source="hyperliquid" type="button">hyperliquid</button>
             <button class="tab" data-source="binance" type="button">binance futures</button>
+          </div>
+          <div class="tabs basis-row" id="basisTabs" role="group" aria-label="Price basis">
+            <button class="tab active" data-basis="mark" type="button">mark</button>
+            <button class="tab" data-basis="mid" type="button" id="basisAlt">mid</button>
           </div>
         </div>
       </section>
@@ -200,6 +205,7 @@
       </div>
     </div>
 
+    <script src="/quotes.js"></script>
     <script src="/engine.js"></script>
     <script src="/alarm.js"></script>
     <script src="/ping.js"></script>

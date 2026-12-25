@@ -7,6 +7,7 @@ const siren = new window.FlatlineSiren();
 const pings = new window.FlatlinePing();
 const state = {
   source: "hyperliquid",
+  basis: "mark",
   symbol: "BTC",
   direction: "BELOW",
   alerts: [],
@@ -87,6 +88,7 @@ function cleanPing(ping) {
 function snapshot() {
   return {
     source: state.source,
+    basis: state.basis,
     symbol: state.symbol,
     alerts: state.alerts.map(cleanAlert),
     sound: state.sound,
@@ -118,6 +120,7 @@ function persist() {
 function applySaved(saved) {
   if (!saved) return;
   state.source = saved.source === "binance" ? "binance" : "hyperliquid";
+  state.basis = window.FlatlineQuotes.normalizeBasis(saved.basis, state.source);
   state.symbol = saved.symbol || "BTC";
   state.alerts = Array.isArray(saved.alerts) ? saved.alerts.map(cleanAlert) : [];
   state.sound = saved.sound || "klaxon";
@@ -139,8 +142,38 @@ function fmtPct(n) {
   return `${sign}${n.toFixed(2)}%`;
 }
 
+function activeSource() {
+  return state.market?.source || state.source;
+}
+
+function activeBasis() {
+  return window.FlatlineQuotes.normalizeBasis(state.basis, activeSource());
+}
+
+function quoteFor(symbol) {
+  if (state.sim[symbol] != null) {
+    return { price: state.sim[symbol], basis: activeBasis(), requested: activeBasis(), fallback: false, note: "" };
+  }
+  if (!state.market) {
+    return { price: null, basis: activeBasis(), requested: activeBasis(), fallback: false, note: "" };
+  }
+  return window.FlatlineQuotes.selectQuote(state.market, symbol, activeBasis());
+}
+
 function livePrices() {
-  return { ...state.prices, ...state.sim };
+  const selected = window.FlatlineQuotes.pricesForBasis(
+    state.market || { source: state.source, prices: state.prices, symbols: state.symbols },
+    activeBasis(),
+  );
+  return { ...selected, ...state.sim };
+}
+
+function resetTape() {
+  state.tape = {};
+  state.lastHero = null;
+  state.lastCard = {};
+  state.hover = null;
+  pings.reset();
 }
 
 function priceRows() {
@@ -180,7 +213,8 @@ async function fetchMarket() {
   if (!data?.ok) data = await window.FlatlineRuntime.market(state.source);
   if (!data?.ok) throw new Error(data?.error || "feed failed");
   state.market = data;
-  state.prices = data.prices || {};
+  state.basis = window.FlatlineQuotes.normalizeBasis(state.basis, data.source || state.source);
+  state.prices = window.FlatlineQuotes.pricesForBasis(data, state.basis);
   state.symbols = data.symbols || Object.keys(state.prices);
   state.lastBeat = Date.now();
   return data;
@@ -394,7 +428,11 @@ function renderHero() {
     $("tickDelta").className = "tick-delta";
   }
   if (Number.isFinite(price)) state.lastHero = price;
-  $("sourceKicker").textContent = `${state.market?.source || state.source} perp`;
+  const quote = quoteFor(state.symbol);
+  const usedBasis = quote.fallback ? quote.basis : activeBasis();
+  $("sourceKicker").textContent = window.FlatlineQuotes.tapeLabel(activeSource(), usedBasis);
+  $("basisNote").hidden = !quote.note;
+  $("basisNote").textContent = quote.note || "";
 
   const near = nearestLine();
   const meter = $("heroMeter");
@@ -428,6 +466,12 @@ function renderHero() {
   }
   document.querySelectorAll("[data-source]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.source === state.source);
+  });
+  const alt = window.FlatlineQuotes.altBasis(activeSource());
+  $("basisAlt").textContent = alt;
+  $("basisAlt").dataset.basis = alt;
+  document.querySelectorAll("[data-basis]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.basis === activeBasis());
   });
   drawSpark();
 }
@@ -578,7 +622,7 @@ function renderOverlay() {
   overlay.hidden = false;
   document.body.classList.add("alarming");
   $("alarmSymbol").textContent = row.symbol;
-  $("alarmLine").textContent = `${fmtPrice(row.price)}  vs  ${row.direction} ${fmtPrice(row.trigger)}`;
+  $("alarmLine").textContent = `${fmtPrice(row.price)} ${quoteFor(row.symbol).basis}  vs  ${row.direction} ${fmtPrice(row.trigger)}`;
   const started = row.triggered_at_ms || Date.now();
   const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
   const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
@@ -616,7 +660,7 @@ async function considerPings() {
   const prices = livePrices();
   const symbols = new Set([state.symbol, ...state.alerts.map((alert) => alert.symbol)]);
   for (const symbol of symbols) {
-    await pings.consider(settings, symbol, prices[symbol], state.alerts);
+    await pings.consider(settings, symbol, prices[symbol], state.alerts, quoteFor(symbol).basis);
   }
 }
 
@@ -646,7 +690,7 @@ function simulateDrop(id) {
   alert.silenced = false;
   alert.latched = false;
   alert.triggered_at_ms = 0;
-  const live = state.prices[alert.symbol] || alert.trigger;
+  const live = livePrices()[alert.symbol] || alert.trigger;
   const next = alert.direction === "ABOVE" ? alert.trigger * 1.01 : alert.trigger * 0.99;
   state.sim[alert.symbol] = next || live;
   persist();
@@ -739,10 +783,24 @@ function bind() {
 
   document.querySelectorAll("[data-source]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.source === btn.dataset.source) return;
       state.source = btn.dataset.source;
+      state.basis = window.FlatlineQuotes.normalizeBasis(state.basis, state.source);
+      resetTape();
       persist();
       tick();
     });
+  });
+
+  $("basisTabs").addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-basis]");
+    if (!btn) return;
+    const next = window.FlatlineQuotes.normalizeBasis(btn.dataset.basis, activeSource());
+    if (next === activeBasis()) return;
+    state.basis = next;
+    resetTape();
+    persist();
+    tick();
   });
 
   document.querySelectorAll("[data-move]").forEach((btn) => {
@@ -805,7 +863,7 @@ function bind() {
       btn.type = "button";
       btn.innerHTML = `<span></span><span></span>`;
       btn.children[0].textContent = symbol;
-      btn.children[1].textContent = fmtPrice(state.prices[symbol]);
+      btn.children[1].textContent = fmtPrice(livePrices()[symbol]);
       btn.addEventListener("click", () => {
         state.symbol = symbol;
         state.lastHero = livePrices()[symbol] || null;

@@ -150,6 +150,7 @@ h3 { font-family: var(--cond); font-size: 28px; letter-spacing: 0.04em; text-tra
 .tick-delta { margin: 6px 0 0; color: var(--ink-3); font-size: 13px; }
 .tick-delta.up { color: var(--up); }
 .tick-delta.down { color: var(--alert); }
+.basis-note { margin: 4px 0 0; color: var(--ink-3); font-size: 12px; }
 
 .scope {
   margin: 18px 0 8px;
