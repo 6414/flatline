@@ -6,10 +6,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { coinFromBinance, binanceSymbol, assertPublicWebhook, isPrivateIp } from "../local-server.mjs";
 import {
+  acceptFresher,
+  applyQuotePatch,
   mergeQuotes,
   normalizeBasis,
   parseBinanceLast,
   parseBinanceMarks,
+  parseBinanceMarkPriceArr,
+  parseBinanceMiniTickerArr,
+  parseHyperliquidActiveAssetCtx,
   parseHyperliquidCtxs,
   pricesFromQuotes,
   selectQuote,
@@ -83,6 +88,76 @@ test("browser feed uses metaAndAssetCtxs and Binance mark", () => {
   assert.match(src, /premiumIndex/);
   assert.match(src, /mid unavailable · using mark/);
   assert.doesNotMatch(src, /allMids/);
+});
+
+test("Hyperliquid activeAssetCtx WS parsing keeps mark and nullable mid", () => {
+  const live = parseHyperliquidActiveAssetCtx({
+    channel: "activeAssetCtx",
+    data: { coin: "BTC", ctx: { markPx: "50546.0", midPx: "50544.5" } },
+  });
+  assert.equal(live.symbol, "BTC");
+  assert.equal(live.quote.mark, 50546);
+  assert.equal(live.quote.mid, 50544.5);
+  const missingMid = parseHyperliquidActiveAssetCtx({
+    channel: "activeAssetCtx",
+    data: { coin: "MATIC", ctx: { markPx: "0.42", midPx: null } },
+  });
+  assert.equal(missingMid.quote.mark, 0.42);
+  assert.equal(missingMid.quote.mid, null);
+  const picked = selectQuote(missingMid.quote, "mid", "hyperliquid");
+  assert.equal(picked.price, 0.42);
+  assert.equal(picked.note, "mid unavailable · using mark");
+  assert.equal(parseHyperliquidActiveAssetCtx({ channel: "pong" }), null);
+  assert.equal(parseHyperliquidActiveAssetCtx({ channel: "subscriptionResponse", data: {} }), null);
+});
+
+test("Binance markPrice@arr@1s WS array parsing maps USDT perps", () => {
+  const quotes = parseBinanceMarkPriceArr([
+    { e: "markPriceUpdate", s: "BTCUSDT", p: "50519.82", st: 1 },
+    { e: "markPriceUpdate", s: "1000PEPEUSDT", p: "0.0123", st: 1 },
+    { e: "markPriceUpdate", s: "ETHUSD_PERP", p: "1800", st: 2 },
+    { e: "markPriceUpdate", s: "ETHUSDT", p: "nope", st: 1 },
+  ]);
+  assert.equal(quotes.BTC.mark, 50519.82);
+  assert.equal(quotes.kPEPE.mark, 0.0123);
+  assert.equal(quotes.ETH, undefined);
+  const wrapped = parseBinanceMarkPriceArr({
+    stream: "!markPrice@arr@1s",
+    data: [{ s: "SOLUSDT", p: "140.5", st: 1 }],
+  });
+  assert.equal(wrapped.SOL.mark, 140.5);
+  const lasts = parseBinanceMiniTickerArr([{ e: "24hrMiniTicker", s: "BTCUSDT", c: "50521.10", st: 1 }]);
+  assert.equal(lasts.BTC.last, 50521.1);
+});
+
+test("older timestamp or sequence cannot overwrite a newer quote", () => {
+  assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 150, seq: 5 }), false);
+  assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 250, seq: 3 }), false);
+  assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 200, seq: 4 }), true);
+  assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 250, seq: 5 }), true);
+  const kept = applyQuotePatch({ mark: 100, mid: 101, last: null }, { mark: 102 });
+  assert.equal(kept.mark, 102);
+  assert.equal(kept.mid, 101);
+  const cleared = applyQuotePatch({ mark: 0.42, mid: 0.43, last: null }, { mark: 0.42, mid: null, last: null });
+  assert.equal(cleared.mid, null);
+});
+
+test("browser market fetches disable cache and abort stalled requests", () => {
+  const engine = fs.readFileSync(path.join(root, "public", "engine.js"), "utf8");
+  const app = fs.readFileSync(path.join(root, "public", "app.js"), "utf8");
+  const stream = fs.readFileSync(path.join(root, "public", "stream.js"), "utf8");
+  assert.match(engine, /cache:\s*"no-store"/);
+  assert.match(engine, /AbortController/);
+  assert.match(engine, /5000/);
+  assert.match(engine, /activeAssetCtx/);
+  assert.match(app, /\/api\/market\?source=\$\{state\.source\}`, \{ cache: "no-store"/);
+  assert.match(app, /visibilityState/);
+  assert.match(app, /"online"/);
+  assert.match(app, /REST_FALLBACK_MS = 1500/);
+  assert.match(app, /REST_RECONCILE_MS = 5000/);
+  assert.match(stream, /wss:\/\/api\.hyperliquid\.xyz\/ws/);
+  assert.match(stream, /!markPrice@arr@1s/);
+  assert.match(stream, /15000/);
 });
 
 test("basis switching selects mark vs mid or last", () => {
@@ -286,6 +361,7 @@ test("live server serves the app, Hyperliquid prices, and Blood eval", async () 
     assert.match(html, /ecgRead/);
     assert.match(html, /basisTabs/);
     assert.match(html, /data-basis="mark"/);
+    assert.match(html, /stream\.js/);
 
     const blocked = await fetch(`http://127.0.0.1:${port}/api/webhook`, {
       method: "POST",

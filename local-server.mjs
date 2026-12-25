@@ -26,6 +26,11 @@ const cache = {
   hyperliquid: { at: 0, payload: null },
   binance: { at: 0, payload: null },
 };
+const inflight = {
+  hyperliquid: null,
+  binance: null,
+};
+const MARKET_TTL_MS = 400;
 let memoryState = { alerts: [], settings: {} };
 const webhookHits = new Map();
 
@@ -61,7 +66,7 @@ async function fetchJson(url, options = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    const res = await fetch(url, { ...options, signal: ctrl.signal });
+    const res = await fetch(url, { cache: "no-store", ...options, signal: ctrl.signal });
     const text = await res.text();
     let data = null;
     try {
@@ -135,10 +140,18 @@ async function loadBinance() {
 async function market(source) {
   const key = source === "binance" ? "binance" : "hyperliquid";
   const hit = cache[key];
-  if (hit.payload && Date.now() - hit.at < 1200) return hit.payload;
-  const payload = key === "binance" ? await loadBinance() : await loadHyperliquid();
-  cache[key] = { at: Date.now(), payload };
-  return payload;
+  if (hit.payload && Date.now() - hit.at < MARKET_TTL_MS) return hit.payload;
+  if (inflight[key]) return inflight[key];
+  inflight[key] = (async () => {
+    try {
+      const payload = key === "binance" ? await loadBinance() : await loadHyperliquid();
+      cache[key] = { at: Date.now(), payload };
+      return payload;
+    } finally {
+      inflight[key] = null;
+    }
+  })();
+  return inflight[key];
 }
 
 function runNative(input) {

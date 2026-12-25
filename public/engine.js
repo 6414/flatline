@@ -10,15 +10,24 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const res = await fetch(url, options);
-    const text = await res.text();
-    let data = null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
+      const res = await fetch(url, { cache: "no-store", ...options, signal: ctrl.signal });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (error) {
+      if (error?.name === "AbortError") throw new Error("market request timed out");
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
-    return { ok: res.ok, status: res.status, data };
   }
 
   function finitePrice(value) {
@@ -142,6 +151,75 @@
       prices: selected.prices,
       basis: "mark",
       ...extra,
+    };
+  }
+
+  function unwrapBinancePayload(payload) {
+    if (payload && typeof payload === "object" && !Array.isArray(payload) && payload.data != null) {
+      return payload.data;
+    }
+    return payload;
+  }
+
+  function parseHyperliquidActiveAssetCtx(message) {
+    const payload = typeof message === "string" ? JSON.parse(message) : message;
+    if (!payload || typeof payload !== "object") return null;
+    const channel = payload.channel;
+    if (channel && channel !== "activeAssetCtx" && channel !== "activeSpotAssetCtx") return null;
+    const data = payload.data && typeof payload.data === "object" ? payload.data : payload;
+    const coin = data.coin;
+    if (typeof coin !== "string" || !SYMBOL_RE.test(coin) || coin.startsWith("#") || coin.startsWith("@")) return null;
+    const ctx = data.ctx && typeof data.ctx === "object" ? data.ctx : {};
+    const mark = finitePrice(ctx.markPx);
+    const mid = finitePrice(ctx.midPx);
+    if (mark == null && mid == null) return null;
+    return { symbol: coin, quote: { mark, mid, last: null } };
+  }
+
+  function parseBinanceMarkPriceArr(payload) {
+    const rows = unwrapBinancePayload(payload);
+    if (!Array.isArray(rows)) return {};
+    const quotes = {};
+    for (const row of rows) {
+      if (row?.st != null && Number(row.st) !== 1) continue;
+      const coin = coinFromBinance(String(row?.symbol || row?.s || ""));
+      const mark = finitePrice(row?.markPrice ?? row?.p);
+      if (!coin || !SYMBOL_RE.test(coin) || mark == null) continue;
+      quotes[coin] = { mark };
+    }
+    return quotes;
+  }
+
+  function parseBinanceMiniTickerArr(payload) {
+    const rows = unwrapBinancePayload(payload);
+    if (!Array.isArray(rows)) return {};
+    const quotes = {};
+    for (const row of rows) {
+      if (row?.st != null && Number(row.st) !== 1) continue;
+      const coin = coinFromBinance(String(row?.symbol || row?.s || ""));
+      const last = finitePrice(row?.price ?? row?.c);
+      if (!coin || !SYMBOL_RE.test(coin) || last == null) continue;
+      quotes[coin] = { last };
+    }
+    return quotes;
+  }
+
+  function acceptFresher(current = {}, incoming = {}) {
+    const currentSeq = Number(current.seq);
+    const incomingSeq = Number(incoming.seq);
+    const currentAt = Number(current.at);
+    const incomingAt = Number(incoming.at);
+    if (Number.isFinite(incomingSeq) && Number.isFinite(currentSeq) && incomingSeq < currentSeq) return false;
+    if (Number.isFinite(incomingAt) && Number.isFinite(currentAt) && incomingAt < currentAt) return false;
+    return true;
+  }
+
+  function applyQuotePatch(prev, patch) {
+    const base = prev && typeof prev === "object" ? prev : { mark: null, mid: null, last: null };
+    return {
+      mark: Object.prototype.hasOwnProperty.call(patch || {}, "mark") ? patch.mark : base.mark ?? null,
+      mid: Object.prototype.hasOwnProperty.call(patch || {}, "mid") ? patch.mid : base.mid ?? null,
+      last: Object.prototype.hasOwnProperty.call(patch || {}, "last") ? patch.last : base.last ?? null,
     };
   }
 
@@ -348,5 +426,10 @@
     selectQuote,
     pricesFromQuotes,
     normalizeBasis,
+    parseHyperliquidActiveAssetCtx,
+    parseBinanceMarkPriceArr,
+    parseBinanceMiniTickerArr,
+    acceptFresher,
+    applyQuotePatch,
   };
 })();

@@ -1,6 +1,8 @@
 const STORE = "flatline.v1";
 const QUICK = ["BTC", "ETH", "SOL", "HYPE", "DOGE"];
-const POLL_MS = 2500;
+const REST_FALLBACK_MS = 1500;
+const REST_RECONCILE_MS = 5000;
+const STALE_MS = 5000;
 const TAPE_MAX = 90;
 
 const siren = new window.FlatlineSiren();
@@ -29,6 +31,17 @@ const state = {
   lastHero: null,
   lastCard: {},
   hover: null,
+  transport: "rest",
+  wsLive: false,
+  quoteSeq: 0,
+  symbolAt: {},
+  restInFlight: false,
+  restQueued: false,
+  restSeq: 0,
+  appliedRestSeq: 0,
+  evalInFlight: false,
+  evalQueued: false,
+  pollTimer: null,
   ping: {
     moveMode: "2",
     customMove: 3,
@@ -178,7 +191,59 @@ function resetTape() {
   state.tape = {};
   state.lastHero = null;
   state.lastCard = {};
+  state.quotes = {};
+  state.prices = {};
+  state.priceNotes = {};
+  state.symbolAt = {};
+  state.quoteSeq = 0;
+  state.appliedRestSeq = 0;
   pings.resetRefs();
+}
+
+function watchedCoins() {
+  return [...new Set([state.symbol, ...state.alerts.map((alert) => alert.symbol)].filter(Boolean))];
+}
+
+function quotePatch(prev, patch) {
+  if (window.FlatlineRuntime?.applyQuotePatch) return window.FlatlineRuntime.applyQuotePatch(prev, patch);
+  const base = prev && typeof prev === "object" ? prev : { mark: null, mid: null, last: null };
+  return {
+    mark: Object.prototype.hasOwnProperty.call(patch || {}, "mark") ? patch.mark : base.mark ?? null,
+    mid: Object.prototype.hasOwnProperty.call(patch || {}, "mid") ? patch.mid : base.mid ?? null,
+    last: Object.prototype.hasOwnProperty.call(patch || {}, "last") ? patch.last : base.last ?? null,
+  };
+}
+
+function fresherThan(current, incoming) {
+  if (window.FlatlineRuntime?.acceptFresher) return window.FlatlineRuntime.acceptFresher(current, incoming);
+  if (Number.isFinite(incoming?.seq) && Number.isFinite(current?.seq) && incoming.seq < current.seq) return false;
+  if (Number.isFinite(incoming?.at) && Number.isFinite(current?.at) && incoming.at < current.at) return false;
+  return true;
+}
+
+function pushWatchedTape() {
+  for (const [symbol, price] of Object.entries(livePrices())) {
+    if (symbol === state.symbol || state.alerts.some((alert) => alert.symbol === symbol)) {
+      pushTape(symbol, price);
+    }
+  }
+}
+
+function syncStream() {
+  window.FlatlineStream?.start({
+    source: state.source,
+    basis: normalizeBasis(state.basis, state.source),
+    coins: watchedCoins(),
+    onQuotes: ingestWsQuotes,
+    onStatus: (status) => {
+      const live = Boolean(status?.connected);
+      if (state.wsLive === live) return;
+      state.wsLive = live;
+      if (!live) state.transport = "rest";
+      schedulePoll();
+      renderLive();
+    },
+  });
 }
 
 function livePrices() {
@@ -213,27 +278,79 @@ function pushTape(symbol, price) {
 
 async function fetchMarket() {
   let data = null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const res = await fetch(`/api/market?source=${state.source}`);
+    const res = await fetch(`/api/market?source=${state.source}`, { cache: "no-store", signal: ctrl.signal });
     if (res.ok) data = await res.json();
   } catch {
     data = null;
+  } finally {
+    clearTimeout(timer);
   }
   if (!data?.ok) data = await window.FlatlineRuntime.market(state.source);
   if (!data?.ok) throw new Error(data?.error || "feed failed");
+  return data;
+}
+
+function ingestRest(data, startedAt, seq) {
+  if (!fresherThan({ seq: state.appliedRestSeq, at: 0 }, { seq, at: startedAt })) return false;
   if (state.market?.source && data.source && state.market.source !== data.source) resetTape();
   state.market = data;
-  state.quotes = data.quotes && typeof data.quotes === "object" ? data.quotes : {};
-  if (!Object.keys(state.quotes).length && data.prices) {
+  const quotes = data.quotes && typeof data.quotes === "object" ? { ...data.quotes } : {};
+  if (!Object.keys(quotes).length && data.prices) {
     for (const [symbol, price] of Object.entries(data.prices)) {
       const n = Number(price);
-      if (Number.isFinite(n) && n > 0) state.quotes[symbol] = { mark: n, mid: null, last: null };
+      if (Number.isFinite(n) && n > 0) quotes[symbol] = { mark: n, mid: null, last: null };
     }
   }
-  applyQuotes();
+  let applied = 0;
+  for (const [symbol, quote] of Object.entries(quotes)) {
+    if ((state.symbolAt[symbol] || 0) > startedAt) continue;
+    state.quotes[symbol] = {
+      mark: quote.mark ?? null,
+      mid: quote.mid ?? null,
+      last: quote.last ?? null,
+    };
+    state.symbolAt[symbol] = startedAt;
+    applied += 1;
+  }
   state.symbols = data.symbols || Object.keys(state.quotes);
-  state.lastBeat = Date.now();
-  return data;
+  state.appliedRestSeq = seq;
+  if (applied) {
+    state.quoteSeq += 1;
+    state.lastBeat = Date.now();
+    if (!state.wsLive) state.transport = "rest";
+  } else if (!state.lastBeat) {
+    state.lastBeat = Date.now();
+  }
+  applyQuotes();
+  return true;
+}
+
+function ingestWsQuotes(quotes) {
+  const at = Date.now();
+  let applied = 0;
+  for (const [symbol, patch] of Object.entries(quotes || {})) {
+    if (!fresherThan({ at: state.symbolAt[symbol] || 0 }, { at })) continue;
+    state.quotes[symbol] = quotePatch(state.quotes[symbol], patch);
+    state.symbolAt[symbol] = at;
+    applied += 1;
+  }
+  if (!applied) return;
+  state.quoteSeq += 1;
+  state.lastBeat = at;
+  state.transport = "ws";
+  state.wsLive = true;
+  if (!state.market) {
+    state.market = { ok: true, source: state.source, fetched_at: at, symbols: Object.keys(state.quotes) };
+  } else {
+    state.market = { ...state.market, fetched_at: at };
+  }
+  if (!state.symbols.length) state.symbols = Object.keys(state.quotes);
+  applyQuotes();
+  pushWatchedTape();
+  refreshBoard();
 }
 
 async function evalBoard(op = "eval", ackIds = [], snoozeMs = 300000) {
@@ -365,6 +482,7 @@ function renderHero() {
       state.symbol = symbol;
       state.lastHero = livePrices()[symbol] || null;
       persist();
+      syncStream();
       render();
     });
     pills.append(btn);
@@ -465,6 +583,7 @@ function renderAlerts() {
     card.querySelector(".remove").addEventListener("click", () => {
       state.alerts = state.alerts.filter((row) => row.id !== alert.id);
       persist();
+      syncStream();
       tick();
     });
     box.append(card);
@@ -544,6 +663,25 @@ function renderOverlay() {
   }
 }
 
+function formatAge(ms) {
+  const age = Math.max(0, ms);
+  if (age < 10000) return `${(age / 1000).toFixed(1)}s`;
+  return `${Math.round(age / 1000)}s`;
+}
+
+function renderLive() {
+  const age = Date.now() - state.lastBeat;
+  const ageLabel = state.lastBeat ? formatAge(age) : "";
+  if (!state.lastBeat) setLive("", "connecting");
+  else if (age > STALE_MS) setLive("stale", `stale · ${ageLabel}`);
+  else setLive("beat", `live · ${state.wsLive ? "ws" : "rest"} · ${ageLabel}`);
+  if (state.market) {
+    const src = state.market.fallback_from ? `${state.market.source} fallback` : state.market.source;
+    const used = selectedQuote(state.symbol).basis || normalizeBasis(state.basis);
+    $("feedMeta").textContent = `${src} · ${used} · ${state.symbols.length} perps · ${new Date(state.market.fetched_at).toLocaleTimeString()}`;
+  }
+}
+
 function render() {
   renderHero();
   renderAlerts();
@@ -552,15 +690,7 @@ function render() {
   $("armSleep").textContent = state.sleepArmed ? "sleep mode armed" : "arm sleep mode";
   $("armSleep").classList.toggle("armed", state.sleepArmed);
   document.body.classList.toggle("sleeping", state.sleepArmed);
-  const age = Date.now() - state.lastBeat;
-  if (!state.lastBeat) setLive("", "connecting");
-  else if (age > 8000) setLive("stale", "stale");
-  else setLive("beat", "live");
-  if (state.market) {
-    const src = state.market.fallback_from ? `${state.market.source} fallback` : state.market.source;
-    const used = selectedQuote(state.symbol).basis || normalizeBasis(state.basis);
-    $("feedMeta").textContent = `${src} · ${used} · ${state.symbols.length} perps · ${new Date(state.market.fetched_at).toLocaleTimeString()}`;
-  }
+  renderLive();
   renderOverlay();
 }
 
@@ -577,14 +707,13 @@ async function considerPings() {
   }
 }
 
-async function tick() {
+async function refreshBoard() {
+  if (state.evalInFlight) {
+    state.evalQueued = true;
+    return;
+  }
+  state.evalInFlight = true;
   try {
-    await fetchMarket();
-    for (const [symbol, price] of Object.entries(livePrices())) {
-      if (symbol === state.symbol || state.alerts.some((alert) => alert.symbol === symbol)) {
-        pushTape(symbol, price);
-      }
-    }
     if (state.alerts.length) await evalBoard();
     await considerPings();
     persist();
@@ -594,6 +723,47 @@ async function tick() {
   } catch (error) {
     setLive("stale", "feed down");
     $("feedMeta").textContent = error.message;
+  } finally {
+    state.evalInFlight = false;
+    if (state.evalQueued) {
+      state.evalQueued = false;
+      refreshBoard();
+    }
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(state.pollTimer);
+  const wait = state.wsLive ? REST_RECONCILE_MS : REST_FALLBACK_MS;
+  state.pollTimer = setTimeout(() => {
+    tick();
+  }, wait);
+}
+
+async function tick() {
+  if (state.restInFlight) {
+    state.restQueued = true;
+    return;
+  }
+  state.restInFlight = true;
+  const seq = ++state.restSeq;
+  const startedAt = Date.now();
+  try {
+    const data = await fetchMarket();
+    ingestRest(data, startedAt, seq);
+    pushWatchedTape();
+    await refreshBoard();
+  } catch (error) {
+    setLive("stale", "feed down");
+    $("feedMeta").textContent = error.message;
+  } finally {
+    state.restInFlight = false;
+    if (state.restQueued) {
+      state.restQueued = false;
+      tick();
+    } else {
+      schedulePoll();
+    }
   }
 }
 
@@ -684,6 +854,7 @@ function bind() {
     $("label").value = "";
     $("note").value = "";
     persist();
+    syncStream();
     tick();
   });
 
@@ -699,8 +870,11 @@ function bind() {
       if (state.source === btn.dataset.source) return;
       state.source = btn.dataset.source;
       state.basis = normalizeBasis(state.basis, state.source);
+      state.wsLive = false;
+      state.transport = "rest";
       resetTape();
       persist();
+      syncStream();
       tick();
     });
   });
@@ -713,6 +887,8 @@ function bind() {
       resetTape();
       applyQuotes();
       persist();
+      syncStream();
+      tick();
       try {
         if (state.alerts.length) await evalBoard();
         await considerPings();
@@ -790,6 +966,7 @@ function bind() {
         $("search").value = "";
         list.hidden = true;
         persist();
+        syncStream();
         render();
       });
       li.append(btn);
@@ -851,7 +1028,10 @@ function bind() {
   });
 
   document.addEventListener("visibilitychange", async () => {
-    if (document.visibilityState === "visible" && state.sleepArmed) {
+    if (document.visibilityState !== "visible") return;
+    window.FlatlineStream?.reconnect();
+    tick();
+    if (state.sleepArmed) {
       try {
         state.wakeLock = await navigator.wakeLock.request("screen");
       } catch {
@@ -859,6 +1039,11 @@ function bind() {
       }
       if (alarmingRows().length) siren.unlock().then(() => siren.start(state.sound)).catch(() => {});
     }
+  });
+
+  window.addEventListener("online", () => {
+    window.FlatlineStream?.reconnect();
+    tick();
   });
 }
 
@@ -885,9 +1070,10 @@ async function boot() {
   window.FlatlineScope.start();
   bind();
   render();
+  syncStream();
   await tick();
-  setInterval(tick, POLL_MS);
   setInterval(() => {
+    renderLive();
     if (alarmingRows().length) renderOverlay();
     else drawSpark();
   }, 500);
