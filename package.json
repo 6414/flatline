@@ -1,0 +1,17 @@
+{
+  "name": "flatline",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "FLATLINE — high-alert perp sleep alarm. Thresholds, latching, and danger scoring run in Blood.",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-engine.mjs",
+    "start": "node local-server.mjs",
+    "dev": "node local-server.mjs",
+    "cli": "node cli.mjs",
+    "test": "node --test test/*.test.mjs && cd engine && blood test && blood check"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

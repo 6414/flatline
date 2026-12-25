@@ -1,0 +1,9 @@
+These webfonts are the same faces blood-lang.org serves:
+
+- Anton
+- OpenMono Kinky
+- OpenMono Cond
+- IBM Plex Mono
+
+Anton and IBM Plex Mono are licensed under the SIL Open Font License.
+Open Mono is an open monospace family. The files are included so FLATLINE can match the Blood site typography offline.

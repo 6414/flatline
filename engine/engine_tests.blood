@@ -1,0 +1,208 @@
+namespace flatline
+
+priv fn px(symbol: str, price: f64) -> Vec<PriceIn> {
+    let prices: Vec<PriceIn> = []
+    prices.push(PriceIn { symbol: symbol.clone(), price: price })
+    prices
+}
+
+priv fn alert(direction: str, trigger: f64) -> AlertIn {
+    AlertIn {
+        id: "a1",
+        symbol: "BTC",
+        direction: direction.clone(),
+        trigger: trigger,
+        entry: 0.0,
+        label: "sleep",
+        note: "",
+        latched: false,
+        silenced: false,
+        snooze_until_ms: 0,
+        triggered_at_ms: 0
+    }
+}
+
+test "below fires only when price prints under the trigger" {
+    assert crossed("BELOW", 99.0, 100.0)
+    assert !crossed("BELOW", 100.0, 100.0)
+    assert !crossed("BELOW", 101.0, 100.0)
+    let safe = evaluate_alert(alert("BELOW", 100.0), px("BTC", 104.0), 10, "eval", [], 300000)
+    assert !safe.crossed
+    assert !safe.latched
+    assert !safe.alarm
+    assert safe.severity == "SAFE"
+    let hit = evaluate_alert(alert("BELOW", 100.0), px("BTC", 99.5), 11, "eval", [], 300000)
+    assert hit.crossed
+    assert hit.latched
+    assert hit.alarm
+    assert hit.state == "ALARM_TRIGGERED"
+    assert hit.severity == "TRIGGERED"
+    assert hit.triggered_at_ms == 11
+}
+
+test "above fires only when price prints over the trigger" {
+    assert crossed("ABOVE", 101.0, 100.0)
+    assert !crossed("ABOVE", 100.0, 100.0)
+    assert !crossed("ABOVE", 99.0, 100.0)
+    let hit = evaluate_alert(alert("ABOVE", 100.0), px("BTC", 100.2), 20, "eval", [], 300000)
+    assert hit.crossed
+    assert hit.alarm
+    assert hit.direction == "ABOVE"
+    let safe = evaluate_alert(alert("ABOVE", 100.0), px("BTC", 97.0), 21, "eval", [], 300000)
+    assert !safe.crossed
+    assert safe.severity == "SAFE"
+}
+
+test "latch stays triggered after the price bounces back" {
+    let first = evaluate_alert(alert("BELOW", 100.0), px("BTC", 99.0), 30, "eval", [], 300000)
+    assert first.latched
+    assert first.alarm
+    let held = alert("BELOW", 100.0)
+    held.latched = first.latched
+    held.triggered_at_ms = first.triggered_at_ms
+    let bounce = evaluate_alert(held, px("BTC", 108.0), 31, "eval", [], 300000)
+    assert !bounce.crossed
+    assert bounce.latched
+    assert bounce.alarm
+    assert bounce.state == "ALARM_TRIGGERED"
+    assert bounce.severity == "TRIGGERED"
+    assert bounce.triggered_at_ms == 30
+}
+
+test "ack clears the latch and a later recovery can re-arm" {
+    let live = alert("BELOW", 100.0)
+    live.latched = true
+    live.triggered_at_ms = 40
+    let ids: Vec<str> = []
+    ids.push("a1")
+    let acked = evaluate_alert(live, px("BTC", 99.0), 41, "ack", ids, 300000)
+    assert !acked.latched
+    assert !acked.alarm
+    assert acked.silenced
+    assert acked.state == "SILENCED"
+
+    let still = alert("BELOW", 100.0)
+    still.silenced = true
+    let held = evaluate_alert(still, px("BTC", 98.0), 42, "eval", [], 300000)
+    assert held.silenced
+    assert !held.alarm
+    assert !held.latched
+
+    let recovered = evaluate_alert(still, px("BTC", 101.0), 43, "eval", [], 300000)
+    assert !recovered.silenced
+    assert !recovered.latched
+    assert recovered.state == "ARMED"
+
+    let again = alert("BELOW", 100.0)
+    let refire = evaluate_alert(again, px("BTC", 99.4), 44, "eval", [], 300000)
+    assert refire.alarm
+}
+
+test "snooze holds the latch and the alarm returns when the snooze ends" {
+    let live = alert("BELOW", 100.0)
+    live.latched = true
+    live.triggered_at_ms = 50
+    let ids: Vec<str> = []
+    ids.push("a1")
+    let snoozed = evaluate_alert(live, px("BTC", 99.0), 1000, "snooze", ids, 5000)
+    assert snoozed.latched
+    assert snoozed.snoozed
+    assert !snoozed.alarm
+    assert snoozed.state == "SNOOZED"
+    assert snoozed.snooze_until_ms == 6000
+
+    let waiting = alert("BELOW", 100.0)
+    waiting.latched = true
+    waiting.triggered_at_ms = 50
+    waiting.snooze_until_ms = 6000
+    let still = evaluate_alert(waiting, px("BTC", 101.0), 4000, "eval", [], 5000)
+    assert still.latched
+    assert still.snoozed
+    assert !still.alarm
+
+    let woke = evaluate_alert(waiting, px("BTC", 101.0), 6000, "eval", [], 5000)
+    assert woke.latched
+    assert !woke.snoozed
+    assert woke.alarm
+    assert woke.state == "ALARM_TRIGGERED"
+}
+
+test "danger meter walks from safe to approaching to critical" {
+    assert severity_of(false, false, true, 4.0) == "SAFE"
+    assert severity_of(false, false, true, 1.2) == "APPROACHING"
+    assert severity_of(false, false, true, 0.4) == "CRITICAL"
+    assert severity_of(true, false, true, 3.0) == "TRIGGERED"
+    assert score_of("SAFE", 6.0) == 0
+    assert score_of("TRIGGERED", -1.0) == 100
+    let near = evaluate_alert(alert("BELOW", 100.0), px("BTC", 101.0), 60, "eval", [], 300000)
+    assert near.severity == "APPROACHING"
+    assert near.score > 0
+    let tight = evaluate_alert(alert("BELOW", 100.0), px("BTC", 100.3), 61, "eval", [], 300000)
+    assert tight.severity == "CRITICAL"
+    assert tight.score > near.score
+}
+
+test "distance is signed room to the trigger" {
+    let below = distance_pct("BELOW", 110.0, 100.0)
+    assert below > 9.9 && below < 10.1
+    let through = distance_pct("BELOW", 95.0, 100.0)
+    assert through < 0.0
+    let above = distance_pct("ABOVE", 90.0, 100.0)
+    assert above > 9.9 && above < 10.1
+}
+
+test "missing prints do not clear a latched alarm" {
+    let live = alert("BELOW", 100.0)
+    live.latched = true
+    live.triggered_at_ms = 70
+    let empty: Vec<PriceIn> = []
+    let row = evaluate_alert(live, empty, 71, "eval", [], 300000)
+    assert row.latched
+    assert row.alarm
+    assert !row.has_price
+}
+
+test "json eval round trip and malformed payloads" {
+    let text = "{\"op\":\"eval\",\"now_ms\":80,\"prices\":[{\"symbol\":\"BTC\",\"price\":99.0}],\"alerts\":[{\"id\":\"a1\",\"symbol\":\"BTC\",\"direction\":\"BELOW\",\"trigger\":100.0}]}"
+    let out = evaluate_json(text)
+    assert out.contains("\"ok\":true")
+    assert out.contains("ALARM_TRIGGERED")
+    assert out.contains("flatline-blood")
+    let bad = evaluate_json("{")
+    assert bad.contains("malformed")
+    let empty = evaluate_json("[]")
+    assert empty.contains("\"ok\":false")
+}
+
+test "demo latch holds through the bounce" {
+    let text = run_demo()
+    assert demo_ok(text)
+    assert text.contains("ALARM_TRIGGERED")
+    assert text.contains("tick bounce")
+}
+
+test "multi alert board reports any alarm" {
+    let alerts: Vec<AlertIn> = []
+    alerts.push(alert("BELOW", 100.0))
+    let eth = alert("ABOVE", 50.0)
+    eth.id = "a2"
+    eth.symbol = "ETH"
+    alerts.push(eth)
+    let prices: Vec<PriceIn> = []
+    prices.push(PriceIn { symbol: "BTC", price: 104.0 })
+    prices.push(PriceIn { symbol: "ETH", price: 55.0 })
+    let out = evaluate(EvalIn {
+        op: "eval",
+        now_ms: 90,
+        snooze_ms: 300000,
+        ack_ids: [],
+        prices: prices,
+        alerts: alerts
+    })
+    assert out.ok
+    assert out.any_alarm
+    assert out.alerts.len() == 2
+    assert out.alerts[0].severity == "SAFE"
+    assert out.alerts[1].alarm
+    assert out.worst_severity == "TRIGGERED"
+}
