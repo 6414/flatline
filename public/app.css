@@ -57,6 +57,7 @@ em { font-style: italic; color: #aaa; }
   justify-content: space-between;
   align-items: flex-start;
   gap: 16px;
+  flex-wrap: wrap;
 }
 .live {
   display: inline-flex;
@@ -97,7 +98,7 @@ h1 {
   border-radius: 2px;
 }
 .warn { color: var(--kick); margin: 0 0 8px; }
-.feed { color: var(--ink-2); margin: 0; font-size: 13px; }
+.feed { color: var(--ink-2); margin: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .band {
   display: grid;
@@ -397,12 +398,13 @@ body.alarming .dock { display: none; }
   body { padding-top: 12px; }
   .hero { padding-top: 8px; }
   .hero-top { align-items: center; }
+  .live { font-size: 12px; margin-left: auto; }
   .lockup { gap: 10px; }
   .blood-drop { width: 34px; }
   .rail-copy { display: none; }
-  #spark { height: 132px; }
+  #spark { height: 116px; }
   #ecg { height: 42px; }
-  h1 { font-size: clamp(48px, 16vw, 64px); }
+  h1 { font-size: clamp(40px, 12vw, 52px); }
   .lead { margin-top: 8px; font-size: 14px; }
   .ecg-strip { margin-top: 10px; }
   .scope { margin: 8px 0 10px; }

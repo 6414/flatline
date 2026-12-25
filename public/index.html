@@ -39,7 +39,7 @@
       <section class="band">
         <div class="rail">
           <h2>live tape</h2>
-          <p class="rail-copy">public perp prints, refreshed every few seconds. mark is the default; mid or last can be selected. the price chart stays separate from the ECG telemetry strip.</p>
+          <p class="rail-copy">public perp prints stream over websocket, with REST reconciliation. mark is the default; mid or last can be selected. the price chart stays separate from the ECG telemetry strip.</p>
         </div>
         <div class="stage">
           <div class="tape-head">
@@ -213,6 +213,7 @@
     </div>
 
     <script src="/engine.js"></script>
+    <script src="/stream.js"></script>
     <script src="/alarm.js"></script>
     <script src="/ping.js"></script>
     <script src="/scope.js"></script>

@@ -6,9 +6,13 @@ The core alert engine is written in [Blood](https://blood-lang.org/): threshold 
 
 ## What it watches
 
-- Hyperliquid perps via `POST https://api.hyperliquid.xyz/info` (`metaAndAssetCtxs`), which returns mark and mid in one call
-- Binance Futures mark via `GET https://fapi.binance.com/fapi/v1/premiumIndex`, and last via `GET https://fapi.binance.com/fapi/v1/ticker/price`, with a public Binance futures mirror if that host is geo-blocked
+- Hyperliquid live marks and mids stream from `wss://api.hyperliquid.xyz/ws` on `activeAssetCtx` for the selected coin and every coin with an armed line. Each frame updates the tape immediately. `midPx: null` falls back to mark, same as REST.
+- Hyperliquid REST `POST https://api.hyperliquid.xyz/info` (`metaAndAssetCtxs`) still loads the full universe and reconciles the stream.
+- Binance Futures mark streams from `!markPrice@arr@1s` on `wss://fstream.binance.com/market/ws/!markPrice@arr@1s`. The older `/ws/!markPrice@arr@1s` path is tried next, then a public futures websocket mirror if the primary host is unreachable.
+- When last is selected, Binance also streams `!miniTicker@arr`. REST `premiumIndex` and `ticker/price` keep last prices and the full symbol list aligned.
+- While the websocket is connected, REST reconciles every 5 seconds. If the socket is down or still connecting, REST polls every 1.5 seconds. Sockets reconnect with backoff from 1s to 15s and tear down cleanly when the venue changes.
 - Default price basis is **mark**. The tape can switch to **mid** on Hyperliquid or **last** on Binance. If mid or last is missing, FLATLINE falls back to mark and notes `mid unavailable · using mark` (or the last-price equivalent)
+- Market fetches use `cache: "no-store"` and a 5s abort timeout. An older REST response cannot overwrite a newer websocket or REST print. The live badge reads `live · ws` or `live · rest`, shows the last-tick age, and marks `stale` after 5 seconds without a fresh price.
 - No API keys
 
 Each line stores a symbol, `BELOW` or `ABOVE`, a trigger, optional entry, label, and liquidation note. The Blood engine reports live distance, a danger meter (`SAFE` → `APPROACHING` → `CRITICAL` → `TRIGGERED`), and `ALARM_TRIGGERED` until you acknowledge it.
