@@ -1,0 +1,68 @@
+namespace flatline
+
+@derive(std.Json, Eq)
+pub struct PriceIn {
+    symbol: str = ""
+    price: f64 = 0.0
+}
+
+@derive(std.Json, Eq)
+pub struct AlertIn {
+    id: str = ""
+    symbol: str = ""
+    direction: str = "BELOW"
+    trigger: f64 = 0.0
+    entry: f64 = 0.0
+    label: str = ""
+    note: str = ""
+    latched: bool = false
+    silenced: bool = false
+    snooze_until_ms: u64 = 0
+    triggered_at_ms: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct EvalIn {
+    op: str = "eval"
+    now_ms: u64 = 0
+    snooze_ms: u64 = 300000
+    ack_ids: Vec<str> = []
+    prices: Vec<PriceIn> = []
+    alerts: Vec<AlertIn> = []
+}
+
+@derive(std.Json, Eq)
+pub struct AlertOut {
+    id: str = ""
+    symbol: str = ""
+    direction: str = "BELOW"
+    trigger: f64 = 0.0
+    entry: f64 = 0.0
+    price: f64 = 0.0
+    has_price: bool = false
+    distance_pct: f64 = 0.0
+    severity: str = "SAFE"
+    score: u64 = 0
+    crossed: bool = false
+    latched: bool = false
+    silenced: bool = false
+    snoozed: bool = false
+    alarm: bool = false
+    state: str = "ARMED"
+    triggered_at_ms: u64 = 0
+    snooze_until_ms: u64 = 0
+    label: str = ""
+    note: str = ""
+    message: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct EvalOut {
+    ok: bool = false
+    error: str = ""
+    any_alarm: bool = false
+    worst_severity: str = "SAFE"
+    worst_score: u64 = 0
+    alerts: Vec<AlertOut> = []
+    engine: str = "flatline-blood"
+}

@@ -1,0 +1,204 @@
+namespace flatline
+
+const APPROACHING_PCT: f64 = 2.0
+const CRITICAL_PCT: f64 = 0.5
+const SAFE_ROOM_PCT: f64 = 5.0
+
+priv fn norm_direction(direction: str) -> str {
+    if direction == "ABOVE" || direction == "above" { "ABOVE" } else { "BELOW" }
+}
+
+priv fn finite_price(price: f64) -> bool {
+    std.f64.is_finite(price) && price > 0.0
+}
+
+/// BELOW fires when live price prints strictly under the trigger.
+/// ABOVE fires when live price prints strictly over the trigger.
+pub fn crossed(direction: str, price: f64, trigger: f64) -> bool {
+    if !finite_price(price) || !finite_price(trigger) { return false }
+    if norm_direction(direction) == "ABOVE" { price > trigger } else { price < trigger }
+}
+
+/// Signed room to the trigger, in percent of the trigger price.
+/// Positive means the print is still on the safe side.
+pub fn distance_pct(direction: str, price: f64, trigger: f64) -> f64 {
+    if !finite_price(price) || !finite_price(trigger) { return 0.0 }
+    if norm_direction(direction) == "ABOVE" {
+        (trigger - price) / trigger * 100.0
+    } else {
+        (price - trigger) / trigger * 100.0
+    }
+}
+
+priv fn severity_of(latched: bool, silenced: bool, has_price: bool, room_pct: f64) -> str {
+    if latched && !silenced { return "TRIGGERED" }
+    if !has_price { return "NO_PRICE" }
+    if room_pct <= CRITICAL_PCT { return "CRITICAL" }
+    if room_pct <= APPROACHING_PCT { return "APPROACHING" }
+    "SAFE"
+}
+
+pub fn score_of(severity: str, room_pct: f64) -> u64 {
+    if severity == "TRIGGERED" { return 100 }
+    if severity == "NO_PRICE" { return 0 }
+    if room_pct <= 0.0 { return 99 }
+    if room_pct >= SAFE_ROOM_PCT { return 0 }
+    let raw = (SAFE_ROOM_PCT - room_pct) / SAFE_ROOM_PCT * 99.0
+    let n = raw.to_u64()
+    if n > 99 { 99 } else { n }
+}
+
+priv fn find_price(prices: Vec<PriceIn>, symbol: str) -> Option<f64> {
+    for p in prices {
+        if p.symbol == symbol && finite_price(p.price) {
+            return .Some(p.price)
+        }
+    }
+    .None
+}
+
+priv fn id_listed(ids: Vec<str>, id: str) -> bool {
+    for item in ids {
+        if item == id { return true }
+    }
+    false
+}
+
+priv fn rank_severity(severity: str) -> u64 {
+    if severity == "TRIGGERED" { return 4 }
+    if severity == "CRITICAL" { return 3 }
+    if severity == "APPROACHING" { return 2 }
+    if severity == "NO_PRICE" { return 1 }
+    0
+}
+
+priv fn message_of(alert: AlertOut) -> str {
+    if alert.alarm {
+        "${alert.symbol} ${alert.direction} ${alert.trigger} — ALARM LATCHED"
+    } else if alert.silenced && alert.crossed {
+        "${alert.symbol} silenced while still through the line"
+    } else if alert.snoozed {
+        "${alert.symbol} snoozed — latch still held"
+    } else if !alert.has_price {
+        "${alert.symbol} waiting on a live print"
+    } else {
+        "${alert.symbol} ${alert.severity} · ${alert.distance_pct}% room"
+    }
+}
+
+pub fn evaluate_alert(alert: AlertIn, prices: Vec<PriceIn>, now_ms: u64, op: str, ack_ids: Vec<str>, snooze_ms: u64) -> AlertOut {
+    let direction = norm_direction(alert.direction)
+    let found = find_price(prices, alert.symbol)
+    let has_price = found is .Some(_)
+    let price = found ?? 0.0
+    let hit = has_price && crossed(direction, price, alert.trigger)
+    let room = if has_price { distance_pct(direction, price, alert.trigger) } else { 0.0 }
+
+    let latched = alert.latched
+    let silenced = alert.silenced
+    let snooze_until = alert.snooze_until_ms
+    let triggered_at = alert.triggered_at_ms
+    let targeted = id_listed(ack_ids, alert.id)
+
+    if targeted && (op == "ack" || op == "silence") {
+        silenced = true
+        latched = false
+        snooze_until = 0
+        triggered_at = 0
+    }
+    if targeted && op == "snooze" {
+        let span = if snooze_ms == 0 { 300000 } else { snooze_ms }
+        snooze_until = now_ms + span
+    }
+
+    // A bounce back through the line clears a silence, so the next cross can fire again.
+    if has_price && !hit {
+        silenced = false
+    }
+
+    // Latch on the cross. Stay latched after a bounce until the user acknowledges.
+    if hit && !silenced {
+        if !latched {
+            triggered_at = now_ms
+        }
+        latched = true
+    }
+
+    let snoozed = latched && !silenced && snooze_until > now_ms
+    let alarm = latched && !silenced && !snoozed
+    let severity = severity_of(latched && !silenced, silenced, has_price, room)
+    let state = if alarm {
+        "ALARM_TRIGGERED"
+    } else if snoozed {
+        "SNOOZED"
+    } else if silenced && hit {
+        "SILENCED"
+    } else if latched {
+        "ALARM_TRIGGERED"
+    } else {
+        "ARMED"
+    }
+
+    let out = AlertOut {
+        id: alert.id.clone(),
+        symbol: alert.symbol.clone(),
+        direction: direction,
+        trigger: alert.trigger,
+        entry: alert.entry,
+        price: price,
+        has_price: has_price,
+        distance_pct: room,
+        severity: severity,
+        score: score_of(severity, room),
+        crossed: hit,
+        latched: latched,
+        silenced: silenced,
+        snoozed: snoozed,
+        alarm: alarm,
+        state: state,
+        triggered_at_ms: triggered_at,
+        snooze_until_ms: snooze_until,
+        label: alert.label.clone(),
+        note: alert.note.clone(),
+        message: ""
+    }
+    out.message = message_of(out)
+    out
+}
+
+pub fn evaluate(input: EvalIn) -> EvalOut {
+    let alerts: Vec<AlertOut> = []
+    let any_alarm = false
+    let worst = "SAFE"
+    let worst_score: u64 = 0
+    for alert in input.alerts {
+        let row = evaluate_alert(alert, input.prices, input.now_ms, input.op, input.ack_ids, input.snooze_ms)
+        if row.alarm { any_alarm = true }
+        if rank_severity(row.severity) > rank_severity(worst) {
+            worst = row.severity.clone()
+        }
+        if row.score > worst_score { worst_score = row.score }
+        alerts.push(row)
+    }
+    EvalOut {
+        ok: true,
+        error: "",
+        any_alarm: any_alarm,
+        worst_severity: worst,
+        worst_score: worst_score,
+        alerts: alerts,
+        engine: "flatline-blood"
+    }
+}
+
+pub fn evaluate_json(text: str) -> str {
+    let parsed = try std.json.decode<EvalIn>(text)
+    match parsed {
+        .Ok(input) => std.json.encode(evaluate(input)),
+        .Err(_) => std.json.encode(EvalOut { ok: false, error: "malformed payload" })
+    }
+}
+
+pub fn fail_json(error: str) -> str {
+    std.json.encode(EvalOut { ok: false, error: error.clone() })
+}

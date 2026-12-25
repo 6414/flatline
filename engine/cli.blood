@@ -1,0 +1,155 @@
+namespace flatline
+
+priv fn banner() -> str {
+    "FLATLINE  ·  high-alert perp sleep alarm  ·  Blood engine\n"
+}
+
+pub fn help_text() -> str {
+    "FLATLINE Blood CLI\n\n  flatline-engine                 read EvalIn JSON on stdin, write EvalOut JSON\n  flatline-engine eval            same as stdin JSON mode\n  flatline-engine demo            simulate a drop, a bounce, and a latch\n  flatline-engine watch SYMBOL DIRECTION TRIGGER\n                                  read live prices on stdin, one per line; type ACK to silence\n  flatline-engine help            show this text\n"
+}
+
+priv fn sample_alert(id: str, symbol: str, direction: str, trigger: f64, latched: bool) -> AlertIn {
+    AlertIn {
+        id: id.clone(),
+        symbol: symbol.clone(),
+        direction: direction.clone(),
+        trigger: trigger,
+        entry: 0.0,
+        label: "demo",
+        note: "",
+        latched: latched,
+        silenced: false,
+        snooze_until_ms: 0,
+        triggered_at_ms: 0
+    }
+}
+
+priv fn one_price(symbol: str, price: f64) -> Vec<PriceIn> {
+    let prices: Vec<PriceIn> = []
+    prices.push(PriceIn { symbol: symbol.clone(), price: price })
+    prices
+}
+
+priv fn step_line(tag: str, row: AlertOut) -> str {
+    "${tag}  ${row.symbol} ${row.price}  ${row.direction} ${row.trigger}  room ${row.distance_pct}%  ${row.severity}  ${row.state}\n"
+}
+
+/// Scripted drop that must stay latched after the price recovers.
+pub fn run_demo() -> str {
+    let out = banner()
+    let alert = sample_alert("demo-btc", "BTC", "BELOW", 100.0, false)
+
+    let first = evaluate_alert(alert, one_price("BTC", 104.0), 1, "eval", [], 300000)
+    out.push(step_line("tick safe", first))
+
+    alert.latched = first.latched
+    alert.triggered_at_ms = first.triggered_at_ms
+    let near = evaluate_alert(alert, one_price("BTC", 100.4), 2, "eval", [], 300000)
+    out.push(step_line("tick near", near))
+
+    alert.latched = near.latched
+    alert.triggered_at_ms = near.triggered_at_ms
+    let hit = evaluate_alert(alert, one_price("BTC", 99.2), 3, "eval", [], 300000)
+    out.push(step_line("tick drop", hit))
+
+    alert.latched = hit.latched
+    alert.triggered_at_ms = hit.triggered_at_ms
+    let bounce = evaluate_alert(alert, one_price("BTC", 103.5), 4, "eval", [], 300000)
+    out.push(step_line("tick bounce", bounce))
+
+    let ids: Vec<str> = []
+    ids.push("demo-btc")
+    alert.latched = bounce.latched
+    alert.triggered_at_ms = bounce.triggered_at_ms
+    let acked = evaluate_alert(alert, one_price("BTC", 103.5), 5, "ack", ids, 300000)
+    out.push(step_line("tick ack", acked))
+
+    if hit.alarm && bounce.alarm && bounce.latched && !acked.alarm && !acked.latched {
+        out.push("DEMO OK  latch held through the bounce and cleared only after ACK\n")
+    } else {
+        out.push("DEMO FAIL  latch did not behave\n")
+    }
+    out
+}
+
+pub fn demo_ok(text: str) -> bool {
+    text.contains("DEMO OK")
+}
+
+priv fn parse_direction(raw: str) -> str {
+    if raw == "ABOVE" || raw == "above" { "ABOVE" } else { "BELOW" }
+}
+
+pub fn watch_loop(symbol: str, direction: str, trigger: f64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let alert = sample_alert("cli", symbol, parse_direction(direction), trigger, false)
+    let out = banner()
+    out.push("watching ${symbol} ${alert.direction} ${trigger}  ·  send prices, one per line  ·  ACK to silence\n")
+    std.sys.Stdio.write_out(out)?
+
+    let buf = std.bytes.Bytes.new()
+    let pending = ""
+    let last_price = trigger
+    let now: u64 = 1
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            if pending.trim().len() > 0 {
+                pending = pending.trim()
+                if pending == "ACK" || pending == "ack" {
+                    let ids: Vec<str> = []
+                    ids.push("cli")
+                    let row = evaluate_alert(alert, one_price(symbol, last_price), now, "ack", ids, 300000)
+                    alert.latched = row.latched
+                    alert.silenced = row.silenced
+                    alert.triggered_at_ms = row.triggered_at_ms
+                    std.sys.Stdio.write_out(step_line("ack", row))?
+                } else {
+                let price = std.num.parse_f64(pending)?
+                last_price = price
+                let row = evaluate_alert(alert, one_price(symbol, price), now, "eval", [], 300000)
+                    alert.latched = row.latched
+                    alert.silenced = row.silenced
+                    alert.snooze_until_ms = row.snooze_until_ms
+                    alert.triggered_at_ms = row.triggered_at_ms
+                    let tag = if row.alarm { "ALARM_TRIGGERED" } else { "tick" }
+                    std.sys.Stdio.write_out(step_line(tag, row))?
+                }
+            }
+            break
+        }
+        pending.push(buf.to_str()?)
+        loop {
+            let cut = pending.find("\n") ?? pending.len()
+            if cut == pending.len() && !pending.contains("\n") { break }
+            let line = pending[..cut].trim()
+            pending = if cut + 1 <= pending.len() { pending[cut + 1..].clone() } else { "" }
+            if line.len() == 0 { continue }
+            if line == "ACK" || line == "ack" {
+                let ids: Vec<str> = []
+                ids.push("cli")
+                let row = evaluate_alert(alert, one_price(symbol, last_price), now, "ack", ids, 300000)
+                alert.latched = row.latched
+                alert.silenced = row.silenced
+                alert.snooze_until_ms = row.snooze_until_ms
+                alert.triggered_at_ms = row.triggered_at_ms
+                std.sys.Stdio.write_out(step_line("ack", row))?
+            } else {
+                let price = std.num.parse_f64(line)?
+                last_price = price
+                let row = evaluate_alert(alert, one_price(symbol, price), now, "eval", [], 300000)
+                alert.latched = row.latched
+                alert.silenced = row.silenced
+                alert.snooze_until_ms = row.snooze_until_ms
+                alert.triggered_at_ms = row.triggered_at_ms
+                let tag = if row.alarm { "ALARM_TRIGGERED" } else { "tick" }
+                std.sys.Stdio.write_out(step_line(tag, row))?
+                if row.alarm {
+                    std.sys.Stdio.write_out("!! FLATLINE  ALARM LATCHED  silence with ACK\n")?
+                }
+            }
+            now += 1
+        }
+    }
+    ""
+}
