@@ -5,6 +5,15 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  binanceSymbol,
+  coinFromBinance,
+  marketPayload,
+  mergeQuotes,
+  parseBinanceLast,
+  parseBinanceMarks,
+  parseHyperliquidCtxs,
+} from "./market.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, "public");
@@ -13,7 +22,6 @@ const wasmEngine = path.join(root, "engine", "bin", "flatline-engine.wasm");
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
 
-const SYMBOL_RE = /^[A-Za-z0-9:_-]{1,32}$/;
 const cache = {
   hyperliquid: { at: 0, payload: null },
   binance: { at: 0, payload: null },
@@ -67,59 +75,21 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-function coinFromBinance(symbol) {
-  if (!symbol.endsWith("USDT") || symbol.includes("_")) return null;
-  const base = symbol.slice(0, -4);
-  if (/^1000[A-Z0-9]+$/.test(base)) return `k${base.slice(4)}`;
-  return base;
-}
-
-function binanceSymbol(coin) {
-  if (/^k[A-Z0-9]+$/.test(coin)) return `1000${coin.slice(1)}USDT`;
-  if (coin.endsWith("USDT")) return coin;
-  return `${coin}USDT`;
-}
-
 async function loadHyperliquid() {
-  const [mids, meta] = await Promise.all([
-    fetchJson("https://api.hyperliquid.xyz/info", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: "allMids" }),
-    }),
-    fetchJson("https://api.hyperliquid.xyz/info", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: "meta" }),
-    }),
-  ]);
-  if (!mids.ok || !mids.data || typeof mids.data !== "object") {
-    throw new Error(`Hyperliquid mids unavailable (${mids.status})`);
-  }
-  const universe = Array.isArray(meta.data?.universe) ? meta.data.universe : [];
-  const names = universe.map((row) => row?.name).filter((name) => typeof name === "string" && SYMBOL_RE.test(name));
-  const prices = {};
-  for (const name of names.length ? names : Object.keys(mids.data)) {
-    if (!SYMBOL_RE.test(name) || name.startsWith("#") || name.startsWith("@")) continue;
-    const price = Number(mids.data[name]);
-    if (Number.isFinite(price) && price > 0) prices[name] = price;
-  }
-  const symbols = Object.keys(prices).sort((a, b) => a.localeCompare(b));
-  return {
-    ok: true,
-    source: "hyperliquid",
+  const res = await fetchJson("https://api.hyperliquid.xyz/info", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ type: "metaAndAssetCtxs" }),
+  });
+  if (!res.ok) throw new Error(`Hyperliquid metaAndAssetCtxs unavailable (${res.status})`);
+  const quotes = parseHyperliquidCtxs(res.data);
+  if (!Object.keys(quotes).length) throw new Error("Hyperliquid returned no usable mark prices");
+  return marketPayload("hyperliquid", quotes, {
     endpoint: "https://api.hyperliquid.xyz/info",
-    fetched_at: Date.now(),
-    symbols,
-    prices,
-  };
+  });
 }
 
-async function loadBinance() {
-  const urls = [
-    "https://fapi.binance.com/fapi/v1/ticker/price",
-    "https://www.binance.com/fapi/v1/ticker/price",
-  ];
+async function fetchBinanceArray(urls) {
   let lastError = "Binance futures unavailable";
   for (const url of urls) {
     const res = await fetchJson(url);
@@ -127,24 +97,39 @@ async function loadBinance() {
       lastError = res.data?.msg || `Binance ${res.status} from ${url}`;
       continue;
     }
-    const prices = {};
-    for (const row of res.data) {
-      const coin = coinFromBinance(String(row.symbol || ""));
-      const price = Number(row.price);
-      if (!coin || !SYMBOL_RE.test(coin) || !Number.isFinite(price) || price <= 0) continue;
-      prices[coin] = price;
-    }
-    return {
-      ok: true,
-      source: "binance",
-      endpoint: url,
-      fetched_at: Date.now(),
-      symbols: Object.keys(prices).sort((a, b) => a.localeCompare(b)),
-      prices,
-      note: url.includes("fapi.binance.com") ? "" : "fapi.binance.com was unreachable; using Binance futures mirror",
-    };
+    return { url, rows: res.data };
   }
   throw new Error(lastError);
+}
+
+async function loadBinance() {
+  const markUrls = [
+    "https://fapi.binance.com/fapi/v1/premiumIndex",
+    "https://www.binance.com/fapi/v1/premiumIndex",
+  ];
+  const lastUrls = [
+    "https://fapi.binance.com/fapi/v1/ticker/price",
+    "https://www.binance.com/fapi/v1/ticker/price",
+  ];
+  const [marks, lasts] = await Promise.allSettled([
+    fetchBinanceArray(markUrls),
+    fetchBinanceArray(lastUrls),
+  ]);
+  const markHit = marks.status === "fulfilled" ? marks.value : null;
+  const lastHit = lasts.status === "fulfilled" ? lasts.value : null;
+  if (!markHit && !lastHit) {
+    throw new Error(marks.reason?.message || lasts.reason?.message || "Binance futures unavailable");
+  }
+  const quotes = mergeQuotes(
+    markHit ? parseBinanceMarks(markHit.rows) : {},
+    lastHit ? parseBinanceLast(lastHit.rows) : {},
+  );
+  if (!Object.keys(quotes).length) throw new Error("Binance returned no usable prices");
+  const endpoint = markHit?.url || lastHit.url;
+  return marketPayload("binance", quotes, {
+    endpoint,
+    note: endpoint.includes("fapi.binance.com") ? "" : "fapi.binance.com was unreachable; using Binance futures mirror",
+  });
 }
 
 async function market(source) {

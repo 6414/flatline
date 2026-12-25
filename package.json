@@ -1,6 +1,7 @@
 {
   "name": "flatline",
   "version": "0.1.0",
+  "private": true,
   "license": "MIT",
   "description": "FLATLINE — high-alert perp sleep alarm. Thresholds, latching, and danger scoring run in Blood.",
   "type": "module",

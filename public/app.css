@@ -74,7 +74,7 @@ em { font-style: italic; color: #aaa; }
 .dot.stale { background: #c9a227; }
 
 .hero, main { width: var(--page); margin-left: auto; margin-right: auto; position: relative; z-index: 2; }
-.hero { padding: 28px 0 8px; }
+.hero { padding: 16px 0 4px; }
 .lockup { display: flex; align-items: center; gap: 16px; color: var(--red); }
 .blood-drop { width: clamp(42px, 8vw, 62px); height: auto; fill: currentColor; }
 h1 {
@@ -86,7 +86,7 @@ h1 {
   letter-spacing: 0.01em;
   color: var(--red);
 }
-.lead { max-width: 46em; margin: 18px 0 8px; }
+.lead { max-width: 46em; margin: 12px 0 6px; }
 .stamp {
   background: var(--red);
   color: #090909;
@@ -103,7 +103,7 @@ h1 {
   display: grid;
   grid-template-columns: minmax(180px, 260px) 1fr;
   gap: clamp(28px, 4vw, 60px);
-  padding: clamp(24px, 4vw, 48px) 0;
+  padding: clamp(18px, 3vw, 28px) 0;
   border-top: 1px solid var(--rule);
 }
 .rail h2 {
@@ -134,7 +134,7 @@ h1 {
 h3, h4 { margin: 0; font-weight: 400; color: var(--head); }
 h3 { font-family: var(--cond); font-size: 28px; letter-spacing: 0.04em; text-transform: uppercase; }
 .readout { text-align: right; }
-.hero-price, .px, .alarm-line, #alarmElapsed, .tick-delta, .scope-read, .prox-row, .log, .results {
+.hero-price, .px, .alarm-line, #alarmElapsed, .tick-delta, .chart-tip, .ecg-head, .prox-row, .log, .results {
   font-variant-numeric: tabular-nums;
 }
 .hero-price {
@@ -150,14 +150,54 @@ h3 { font-family: var(--cond); font-size: 28px; letter-spacing: 0.04em; text-tra
 .tick-delta { margin: 6px 0 0; color: var(--ink-3); font-size: 13px; }
 .tick-delta.up { color: var(--up); }
 .tick-delta.down { color: var(--alert); }
+.basis-note { margin: 6px 0 0; color: var(--ink-3); font-size: 12px; letter-spacing: 0.03em; }
+.basis-row { margin: 14px 0 0; }
+.basis-row .tab { min-width: 56px; min-height: 44px; padding: 8px 10px 10px; }
+
+.ecg-strip {
+  margin: 12px 0 0;
+  background: #0d0c0c;
+  border: 1px solid #1c1c1c;
+}
+.ecg-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px 0;
+  color: var(--ink-3);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: lowercase;
+  font-variant-numeric: tabular-nums;
+}
+#ecgRead { color: #cfcfcf; text-transform: none; letter-spacing: 0.04em; }
+#ecgRead[data-tone="elevated"] { color: #e2b15a; }
+#ecgRead[data-tone="flatline"] { color: var(--alert); }
+#ecg { width: 100%; height: 52px; display: block; }
 
 .scope {
-  margin: 18px 0 8px;
-  background: var(--panel);
-  padding: 10px 10px 8px;
+  position: relative;
+  margin: 10px 0 8px;
+  background: #10100f;
+  border: 1px solid #1c1c1c;
+  padding: 0;
 }
-#spark { width: 100%; height: 148px; display: block; }
-.scope-read { margin: 4px 2px 0; color: var(--ink-3); font-size: 12px; min-height: 1.4em; }
+#spark { width: 100%; height: 176px; display: block; touch-action: none; }
+.chart-tip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  background: rgba(9, 9, 9, 0.92);
+  border: 1px solid #2a2a2a;
+  color: #f2f2f2;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  padding: 4px 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  z-index: 3;
+}
 
 .prox { margin: 14px 0 4px; }
 .prox-row { color: var(--ink-2); font-size: 13px; margin-bottom: 8px; }
@@ -314,9 +354,9 @@ body.alarming .dock { display: none; }
   position: absolute;
   left: 0;
   right: 0;
-  top: 12%;
+  top: 7%;
   width: 100%;
-  height: 120px;
+  height: 112px;
   pointer-events: none;
 }
 .overlay-card {
@@ -355,14 +395,18 @@ body.alarming .dock { display: none; }
   .band { grid-template-columns: 1fr; gap: 16px; padding: 32px 0; }
   .form, .sound-grid { grid-template-columns: 1fr; }
   body { padding-top: 12px; }
-  .hero { padding-top: 12px; }
+  .hero { padding-top: 8px; }
   .hero-top { align-items: center; }
   .lockup { gap: 10px; }
   .blood-drop { width: 34px; }
   .rail-copy { display: none; }
   #spark { height: 132px; }
+  #ecg { height: 42px; }
   h1 { font-size: clamp(48px, 16vw, 64px); }
-  .lead { margin-top: 14px; }
+  .lead { margin-top: 8px; font-size: 14px; }
+  .ecg-strip { margin-top: 10px; }
+  .scope { margin: 8px 0 10px; }
+  .basis-row { margin-top: 8px; }
   .band { padding: 22px 0; }
   .rail p { font-size: 14px; }
   .log li { grid-template-columns: 78px 1fr; }
