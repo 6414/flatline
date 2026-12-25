@@ -2,15 +2,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  assembleBinanceQuotes,
-  binanceSymbol,
-  normalizeBasis,
-  parseBinancePremiumIndex,
-  parseBinanceTickerPrice,
-  parseHyperliquidMetaAndAssetCtxs,
-  selectQuote,
-} from "./lib/quotes.mjs";
+import { normalizeBasis, parseBinanceLast, parseBinanceMarks, parseHyperliquidCtxs, selectQuote } from "./market.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const engine = path.join(root, "engine", "bin", "flatline-engine");
@@ -24,7 +16,6 @@ function usage() {
 
 The Blood engine owns trigger logic, latching, and severity.
 Prices come from the same free public feeds as the web app.
-Default trigger basis is mark. Hyperliquid can switch to mid; Binance can switch to last.
 Type ACK and press enter to silence a latched alarm.
 `);
 }
@@ -46,57 +37,49 @@ function runEngine(args, input) {
 
 async function fetchJson(url, options = {}) {
   const res = await fetch(url, options);
-  const text = await res.text();
-  let data = null;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    data = null;
-  }
-  return { ok: res.ok, status: res.status, data };
+  const data = await res.json().catch(() => null);
+  return { ok: res.ok, data };
 }
 
-async function loadHyperliquidMarket() {
-  const res = await fetchJson("https://api.hyperliquid.xyz/info", {
+async function fetchBinanceRows(urls) {
+  for (const url of urls) {
+    const res = await fetchJson(url);
+    if (res.ok && Array.isArray(res.data)) return res.data;
+  }
+  return null;
+}
+
+async function fetchPrice(source, symbol, basis) {
+  if (source === "binance") {
+    const [marks, lasts] = await Promise.all([
+      fetchBinanceRows([
+        "https://fapi.binance.com/fapi/v1/premiumIndex",
+        "https://www.binance.com/fapi/v1/premiumIndex",
+      ]),
+      fetchBinanceRows([
+        "https://fapi.binance.com/fapi/v1/ticker/price",
+        "https://www.binance.com/fapi/v1/ticker/price",
+      ]),
+    ]);
+    const quote = {
+      mark: marks ? parseBinanceMarks(marks)[symbol]?.mark ?? null : null,
+      mid: null,
+      last: lasts ? parseBinanceLast(lasts)[symbol]?.last ?? null : null,
+    };
+    const picked = selectQuote(quote, basis, "binance");
+    if (picked.price == null) throw new Error("Binance price unavailable");
+    return picked;
+  }
+  const res = await fetch("https://api.hyperliquid.xyz/info", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ type: "metaAndAssetCtxs" }),
   });
-  if (!res.ok || !Array.isArray(res.data)) throw new Error("Hyperliquid price unavailable");
-  return {
-    ok: true,
-    source: "hyperliquid",
-    ...parseHyperliquidMetaAndAssetCtxs(res.data),
-  };
-}
-
-async function loadBinanceMarket() {
-  const hosts = ["https://fapi.binance.com", "https://www.binance.com"];
-  for (const host of hosts) {
-    const [premium, ticker] = await Promise.all([
-      fetchJson(`${host}/fapi/v1/premiumIndex`),
-      fetchJson(`${host}/fapi/v1/ticker/price`),
-    ]);
-    const marks = premium.ok && Array.isArray(premium.data) ? parseBinancePremiumIndex(premium.data) : {};
-    const lasts = ticker.ok && Array.isArray(ticker.data) ? parseBinanceTickerPrice(ticker.data) : {};
-    if (!Object.keys(marks).length && !Object.keys(lasts).length) continue;
-    return {
-      ok: true,
-      source: "binance",
-      ...assembleBinanceQuotes(marks, lasts),
-    };
-  }
-  throw new Error("Binance price unavailable");
-}
-
-async function fetchQuote(source, symbol, basis) {
-  const market = source === "binance" ? await loadBinanceMarket() : await loadHyperliquidMarket();
-  const quote = selectQuote(market, symbol, basis);
-  if (quote.price == null) {
-    const pair = source === "binance" ? binanceSymbol(symbol) : symbol;
-    throw new Error(`no ${source} ${normalizeBasis(basis, source)} for ${pair}`);
-  }
-  return quote;
+  if (!res.ok) throw new Error("Hyperliquid price unavailable");
+  const quotes = parseHyperliquidCtxs(await res.json());
+  const picked = selectQuote(quotes[symbol], basis, "hyperliquid");
+  if (picked.price == null) throw new Error(`no Hyperliquid ${normalizeBasis(basis, "hyperliquid")} for ${symbol}`);
+  return picked;
 }
 
 async function evalOnce(alert, price) {
@@ -133,8 +116,7 @@ async function watch(symbol, direction, trigger, source, basis) {
     snooze_until_ms: 0,
     triggered_at_ms: 0,
   };
-  const usedBasis = normalizeBasis(basis, source);
-  console.log(`FLATLINE watch  ${symbol} ${direction} ${trigger}  source=${source}  basis=${usedBasis}`);
+  console.log(`FLATLINE watch  ${symbol} ${direction} ${trigger}  source=${source}  basis=${normalizeBasis(basis, source)}`);
   console.log("Leave this terminal open. Type ACK to silence a latched alarm.\n");
 
   let pendingAck = false;
@@ -145,8 +127,8 @@ async function watch(symbol, direction, trigger, source, basis) {
 
   for (;;) {
     try {
-      const quote = await fetchQuote(source, symbol, usedBasis);
-      const price = quote.price;
+      const picked = await fetchPrice(source, symbol, basis);
+      const price = picked.price;
       if (pendingAck) {
         alert._op = "ack";
         pendingAck = false;
@@ -160,8 +142,8 @@ async function watch(symbol, direction, trigger, source, basis) {
       alert.snooze_until_ms = row.snooze_until_ms;
       alert.triggered_at_ms = row.triggered_at_ms;
       const stamp = new Date().toISOString().slice(11, 19);
-      const tag = quote.fallback ? `${quote.basis} fallback` : quote.basis;
-      const line = `${stamp}  ${symbol} ${price} ${tag}  ${row.direction} ${row.trigger}  room ${row.distance_pct.toFixed(2)}%  ${row.severity}  ${row.state}`;
+      const basisNote = picked.note ? `  ${picked.note}` : "";
+      const line = `${stamp}  ${symbol} ${picked.basis} ${price}  ${row.direction} ${row.trigger}  room ${row.distance_pct.toFixed(2)}%  ${row.severity}  ${row.state}${basisNote}`;
       if (row.alarm) {
         process.stdout.write(`\x1b[41m\x1b[97m ${line}  ALARM \x1b[0m\x07\n`);
       } else {
@@ -187,8 +169,8 @@ if (args[0] === "demo") {
   const sourceFlag = args.indexOf("--source");
   const source = sourceFlag >= 0 ? args[sourceFlag + 1] : "hyperliquid";
   const basisFlag = args.indexOf("--basis");
-  const basis = basisFlag >= 0 ? args[basisFlag + 1] : "mark";
   const venue = source === "binance" ? "binance" : "hyperliquid";
+  const basis = basisFlag >= 0 ? args[basisFlag + 1] : "mark";
   await watch(args[1], args[2].toUpperCase(), args[3], venue, basis);
 } else {
   usage();

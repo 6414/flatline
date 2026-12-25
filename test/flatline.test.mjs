@@ -6,15 +6,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { coinFromBinance, binanceSymbol, assertPublicWebhook, isPrivateIp } from "../local-server.mjs";
 import {
-  assembleBinanceQuotes,
+  mergeQuotes,
   normalizeBasis,
-  parseBinancePremiumIndex,
-  parseBinanceTickerPrice,
-  parseHyperliquidMetaAndAssetCtxs,
-  pricesForBasis,
+  parseBinanceLast,
+  parseBinanceMarks,
+  parseHyperliquidCtxs,
+  pricesFromQuotes,
   selectQuote,
-  tapeLabel,
-} from "../lib/quotes.mjs";
+} from "../market.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const engine = path.join(root, "engine", "bin", "flatline-engine");
@@ -28,93 +27,82 @@ function evalEngine(payload) {
   return JSON.parse(result.stdout);
 }
 
+test("Hyperliquid metaAndAssetCtxs parsing keeps mark and nullable mid", () => {
+  const quotes = parseHyperliquidCtxs([
+    { universe: [{ name: "BTC" }, { name: "MATIC" }, { name: "ETH" }, { name: "BAD" }] },
+    [
+      { markPx: "50068.0", midPx: "50064.5" },
+      { markPx: "0.42", midPx: null },
+      { markPx: "1800.5", midPx: "NaN" },
+      { markPx: "nope", midPx: null },
+    ],
+  ]);
+  assert.equal(quotes.BTC.mark, 50068);
+  assert.equal(quotes.BTC.mid, 50064.5);
+  assert.equal(quotes.MATIC.mark, 0.42);
+  assert.equal(quotes.MATIC.mid, null);
+  assert.equal(quotes.ETH.mid, null);
+  assert.equal(quotes.BAD, undefined);
+  assert.throws(() => parseHyperliquidCtxs({}), /metaAndAssetCtxs/);
+});
+
+test("midPx null falls back to mark without dropping the coin", () => {
+  const quote = { mark: 0.42, mid: null, last: null };
+  const picked = selectQuote(quote, "mid", "hyperliquid");
+  assert.equal(picked.price, 0.42);
+  assert.equal(picked.basis, "mark");
+  assert.equal(picked.fallback, true);
+  assert.equal(picked.note, "mid unavailable · using mark");
+  const selected = pricesFromQuotes({ MATIC: quote, BTC: { mark: 100, mid: 101, last: null } }, "mid", "hyperliquid");
+  assert.equal(selected.prices.MATIC, 0.42);
+  assert.equal(selected.prices.BTC, 101);
+  assert.equal(selected.notes.MATIC, "mid unavailable · using mark");
+  assert.equal(Number.isFinite(selected.prices.MATIC), true);
+});
+
+test("Binance premiumIndex mark parsing and last-price merge", () => {
+  const marks = parseBinanceMarks([
+    { symbol: "BTCUSDT", markPrice: "50059.40" },
+    { symbol: "1000PEPEUSDT", markPrice: "0.0123" },
+    { symbol: "ETHUSDT", markPrice: "nope" },
+  ]);
+  const lasts = parseBinanceLast([
+    { symbol: "BTCUSDT", price: "50061.10" },
+    { symbol: "1000PEPEUSDT", price: "0.0124" },
+  ]);
+  const quotes = mergeQuotes(marks, lasts);
+  assert.equal(quotes.BTC.mark, 50059.4);
+  assert.equal(quotes.BTC.last, 50061.1);
+  assert.equal(quotes.kPEPE.mark, 0.0123);
+  assert.equal(quotes.ETH, undefined);
+});
+
+test("browser feed uses metaAndAssetCtxs and Binance mark", () => {
+  const src = fs.readFileSync(path.join(root, "public", "engine.js"), "utf8");
+  assert.match(src, /metaAndAssetCtxs/);
+  assert.match(src, /premiumIndex/);
+  assert.match(src, /mid unavailable · using mark/);
+  assert.doesNotMatch(src, /allMids/);
+});
+
+test("basis switching selects mark vs mid or last", () => {
+  const hl = { mark: 100, mid: 101, last: null };
+  assert.equal(normalizeBasis(undefined, "hyperliquid"), "mark");
+  assert.equal(selectQuote(hl, "mark", "hyperliquid").price, 100);
+  assert.equal(selectQuote(hl, "mid", "hyperliquid").price, 101);
+  assert.equal(selectQuote(hl, "mid", "hyperliquid").basis, "mid");
+  const bn = { mark: 100, mid: null, last: 99.5 };
+  assert.equal(normalizeBasis("mid", "binance"), "last");
+  assert.equal(selectQuote(bn, "mark", "binance").price, 100);
+  assert.equal(selectQuote(bn, "last", "binance").price, 99.5);
+  assert.equal(selectQuote({ mark: 100, mid: null, last: null }, "last", "binance").note, "last unavailable · using mark");
+});
+
 test("binance symbols map onto Hyperliquid-style coins", () => {
   assert.equal(coinFromBinance("BTCUSDT"), "BTC");
   assert.equal(coinFromBinance("1000PEPEUSDT"), "kPEPE");
   assert.equal(binanceSymbol("BTC"), "BTCUSDT");
   assert.equal(binanceSymbol("kPEPE"), "1000PEPEUSDT");
-});
-
-const HL_FIXTURE = [
-  {
-    universe: [{ name: "BTC" }, { name: "MATIC" }, { name: "HYPE" }, { name: "@107" }],
-  },
-  [
-    { markPx: "50068.0", midPx: "50068.5" },
-    { markPx: "0.37621", midPx: null },
-    { markPx: "70.298", midPx: "70.3035" },
-    { markPx: "1.0", midPx: "1.0" },
-  ],
-];
-
-test("metaAndAssetCtxs parsing keeps mark and nullable mid", () => {
-  const parsed = parseHyperliquidMetaAndAssetCtxs(HL_FIXTURE);
-  assert.equal(parsed.marks.BTC, 50068);
-  assert.equal(parsed.mids.BTC, 50068.5);
-  assert.equal(parsed.prices.BTC, 50068);
-  assert.equal(parsed.marks.MATIC, 0.37621);
-  assert.equal(parsed.mids.MATIC, null);
-  assert.equal(parsed.prices.MATIC, 0.37621);
-  assert.equal(parsed.symbols.includes("MATIC"), true);
-  assert.equal(parsed.symbols.includes("@107"), false);
-  assert.equal(Number.isFinite(parsed.prices.MATIC), true);
-});
-
-test("midPx null falls back to mark without dropping the coin", () => {
-  const market = { source: "hyperliquid", ...parseHyperliquidMetaAndAssetCtxs(HL_FIXTURE) };
-  const mid = selectQuote(market, "BTC", "mid");
-  assert.equal(mid.price, 50068.5);
-  assert.equal(mid.basis, "mid");
-  assert.equal(mid.fallback, false);
-
-  const thin = selectQuote(market, "MATIC", "mid");
-  assert.equal(thin.price, 0.37621);
-  assert.equal(thin.basis, "mark");
-  assert.equal(thin.fallback, true);
-  assert.equal(thin.note, "mid unavailable · using mark");
-  assert.equal(Number.isNaN(thin.price), false);
-
-  const selected = pricesForBasis(market, "mid");
-  assert.equal(selected.MATIC, 0.37621);
-  assert.equal(selected.BTC, 50068.5);
-});
-
-test("Binance premiumIndex mark parsing and last-price switch", () => {
-  const marks = parseBinancePremiumIndex([
-    { symbol: "BTCUSDT", markPrice: "50054.10000000" },
-    { symbol: "1000PEPEUSDT", markPrice: "0.00394305" },
-    { symbol: "BTCUSDT_250328", markPrice: "50100" },
-    { symbol: "ETHUSDT", markPrice: "not-a-price" },
-  ]);
-  const lasts = parseBinanceTickerPrice([
-    { symbol: "BTCUSDT", price: "50054.10" },
-    { symbol: "1000PEPEUSDT", price: "0.0039410" },
-  ]);
-  assert.equal(marks.BTC, 50054.1);
-  assert.equal(marks.kPEPE, 0.00394305);
-  assert.equal(marks.ETH, undefined);
-  const market = { source: "binance", ...assembleBinanceQuotes(marks, lasts) };
-  assert.equal(market.prices.BTC, 50054.1);
-  assert.equal(selectQuote(market, "BTC", "mark").price, 50054.1);
-  assert.equal(selectQuote(market, "BTC", "last").price, 50054.1);
-  assert.equal(selectQuote(market, "kPEPE", "last").price, 0.003941);
-  assert.equal(selectQuote(market, "kPEPE", "last").basis, "last");
-});
-
-test("basis switching remaps mid and last by venue", () => {
-  assert.equal(normalizeBasis(undefined, "hyperliquid"), "mark");
-  assert.equal(normalizeBasis("mid", "hyperliquid"), "mid");
-  assert.equal(normalizeBasis("last", "hyperliquid"), "mid");
-  assert.equal(normalizeBasis("mid", "binance"), "last");
-  assert.equal(normalizeBasis("last", "binance"), "last");
-  assert.equal(tapeLabel("hyperliquid", "mark"), "hyperliquid perp · mark");
-  assert.equal(tapeLabel("hyperliquid", "mid"), "hyperliquid perp · mid");
-  assert.equal(tapeLabel("binance", "mark"), "binance perp · mark");
-  assert.equal(tapeLabel("binance", "last"), "binance perp · last");
-
-  const hl = { source: "hyperliquid", ...parseHyperliquidMetaAndAssetCtxs(HL_FIXTURE) };
-  assert.equal(pricesForBasis(hl, "mark").BTC, 50068);
-  assert.equal(pricesForBasis(hl, "mid").BTC, 50068.5);
 });
 
 test("Blood engine latches a below cross and holds through a bounce", () => {
@@ -294,8 +282,10 @@ test("live server serves the app, Hyperliquid prices, and Blood eval", async () 
     assert.match(html, /FLATLINE/);
     assert.match(html, /pingLog/);
     assert.match(html, /spark/);
+    assert.match(html, /id="ecg"/);
+    assert.match(html, /ecgRead/);
+    assert.match(html, /basisTabs/);
     assert.match(html, /data-basis="mark"/);
-    assert.match(html, /id="basisAlt"/);
 
     const blocked = await fetch(`http://127.0.0.1:${port}/api/webhook`, {
       method: "POST",
@@ -310,21 +300,18 @@ test("live server serves the app, Hyperliquid prices, and Blood eval", async () 
 
     const market = await fetch(`http://127.0.0.1:${port}/api/market?source=hyperliquid`).then((res) => res.json());
     assert.equal(market.ok, true);
-    assert.equal(market.default_basis, "mark");
+    assert.equal(market.basis, "mark");
     assert.ok(market.prices.BTC > 0);
-    assert.ok(market.marks.BTC > 0);
-    assert.equal(market.prices.BTC, market.marks.BTC);
-    assert.ok(market.mids.BTC == null || market.mids.BTC > 0);
+    assert.ok(market.quotes.BTC.mark > 0);
+    assert.ok(market.quotes.BTC.mid == null || market.quotes.BTC.mid > 0);
+    assert.equal(market.prices.BTC, market.quotes.BTC.mark);
     assert.ok(market.symbols.includes("HYPE"));
-    assert.ok(market.symbols.includes("BTC"));
 
     const binance = await fetch(`http://127.0.0.1:${port}/api/market?source=binance`).then((res) => res.json());
     assert.equal(binance.ok, true);
-    if (binance.source === "binance") {
-      assert.ok(binance.marks.BTC > 0);
-      assert.ok(binance.lasts.BTC > 0);
-      assert.equal(binance.prices.BTC, binance.marks.BTC);
-    }
+    assert.ok(binance.quotes.BTC.mark > 0);
+    assert.ok(binance.quotes.BTC.last == null || binance.quotes.BTC.last > 0);
+    assert.equal(binance.prices.BTC, binance.quotes.BTC.mark);
 
     const trigger = market.prices.BTC * 1.01;
     const evaluated = await fetch(`http://127.0.0.1:${port}/api/eval`, {

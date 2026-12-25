@@ -23,10 +23,8 @@
       this.ctx = null;
     }
 
-    reset() {
+    resetRefs() {
       this.refs = {};
-      this.warnState = {};
-      this.alarmState = {};
     }
 
     push(entry) {
@@ -118,9 +116,10 @@
       });
     }
 
-    async consider(settings, symbol, price, alerts, basis = "mark") {
+    async consider(settings, symbol, price, alerts, meta = {}) {
       if (!Number.isFinite(price) || price <= 0) return;
-      const tag = String(basis || "mark").toLowerCase();
+      const basis = meta.basis || "mark";
+      const note = meta.note ? ` ${meta.note}.` : "";
       const prev = this.refs[symbol];
       if (prev == null) {
         this.refs[symbol] = price;
@@ -130,10 +129,11 @@
           const dir = move > 0 ? "up" : "down";
           await this.emit(settings, {
             kind: "move",
-            title: `${symbol} ${dir} ${Math.abs(move).toFixed(2)}% · ${tag}`,
-            body: `${symbol} ${tag} printed ${price} after a ${move.toFixed(2)}% move.`,
+            title: `${symbol} ${dir} ${Math.abs(move).toFixed(2)}% · ${basis}`,
+            body: `${symbol} ${basis} printed ${price} after a ${move.toFixed(2)}% move.${note}`,
             symbol,
             price,
+            basis,
           });
           this.refs[symbol] = price;
         }
@@ -150,10 +150,11 @@
         if (settings.onWarning && inZone && !this.warnState[key]) {
           await this.emit(settings, {
             kind: "warning",
-            title: `${symbol} entered the warning zone · ${tag}`,
-            body: `${symbol} ${tag} is ${room.toFixed(2)}% from ${alert.direction} ${alert.trigger}.`,
+            title: `${symbol} entered the warning zone · ${basis}`,
+            body: `${symbol} ${basis} is ${room.toFixed(2)}% from ${alert.direction} ${alert.trigger}.${note}`,
             symbol,
             price,
+            basis,
           });
         }
         this.warnState[key] = inZone;
@@ -161,10 +162,11 @@
         if (settings.onAlarm && view.alarm && !this.alarmState[key]) {
           await this.emit(settings, {
             kind: "alarm",
-            title: `${symbol} alarm triggered · ${tag}`,
-            body: `${symbol} ${tag} ${price} crossed ${alert.direction} ${alert.trigger}.`,
+            title: `${symbol} alarm triggered · ${basis}`,
+            body: `${symbol} ${basis} ${price} crossed ${alert.direction} ${alert.trigger}.${note}`,
             symbol,
             price,
+            basis,
           });
         }
         this.alarmState[key] = Boolean(view.alarm);

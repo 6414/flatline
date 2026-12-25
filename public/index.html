@@ -39,7 +39,7 @@
       <section class="band">
         <div class="rail">
           <h2>live tape</h2>
-          <p class="rail-copy">public perp marks by default, refreshed every few seconds. switch to mid or last if you want the book. the sparkline is the recent heartbeat, with your trigger drawn across it.</p>
+          <p class="rail-copy">public perp prints, refreshed every few seconds. mark is the default; mid or last can be selected. the price chart stays separate from the ECG telemetry strip.</p>
         </div>
         <div class="stage">
           <div class="tape-head">
@@ -53,9 +53,20 @@
               <p class="basis-note" id="basisNote" hidden></p>
             </div>
           </div>
+          <div class="tabs basis-row" id="basisTabs" role="group" aria-label="Price basis">
+            <button class="tab active" data-basis="mark" type="button">mark</button>
+            <button class="tab" data-basis="mid" type="button" id="basisAlt">mid</button>
+          </div>
+          <div class="ecg-strip">
+            <div class="ecg-head">
+              <span>ecg telemetry</span>
+              <span id="ecgRead">68 BPM · SINUS</span>
+            </div>
+            <canvas id="ecg" width="860" height="64" aria-label="ECG telemetry strip"></canvas>
+          </div>
           <div class="scope">
-            <canvas id="spark" width="860" height="200" aria-label="Live price sparkline"></canvas>
-            <p class="scope-read" id="scopeRead">hover the tape for a print</p>
+            <canvas id="spark" width="860" height="220" aria-label="Live price chart"></canvas>
+            <div class="chart-tip" id="chartTip" hidden></div>
           </div>
           <div class="prox">
             <div class="prox-row">
@@ -73,10 +84,6 @@
           <div class="tabs source-row">
             <button class="tab active" data-source="hyperliquid" type="button">hyperliquid</button>
             <button class="tab" data-source="binance" type="button">binance futures</button>
-          </div>
-          <div class="tabs basis-row" id="basisTabs" role="group" aria-label="Price basis">
-            <button class="tab active" data-basis="mark" type="button">mark</button>
-            <button class="tab" data-basis="mid" type="button" id="basisAlt">mid</button>
           </div>
         </div>
       </section>
@@ -205,10 +212,10 @@
       </div>
     </div>
 
-    <script src="/quotes.js"></script>
     <script src="/engine.js"></script>
     <script src="/alarm.js"></script>
     <script src="/ping.js"></script>
+    <script src="/scope.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

@@ -15,6 +15,8 @@ const state = {
   volume: 0.86,
   sleepArmed: false,
   prices: {},
+  quotes: {},
+  priceNotes: {},
   symbols: [],
   sim: {},
   market: null,
@@ -120,7 +122,7 @@ function persist() {
 function applySaved(saved) {
   if (!saved) return;
   state.source = saved.source === "binance" ? "binance" : "hyperliquid";
-  state.basis = window.FlatlineQuotes.normalizeBasis(saved.basis, state.source);
+  state.basis = normalizeBasis(saved.basis, state.source);
   state.symbol = saved.symbol || "BTC";
   state.alerts = Array.isArray(saved.alerts) ? saved.alerts.map(cleanAlert) : [];
   state.sound = saved.sound || "klaxon";
@@ -142,38 +144,45 @@ function fmtPct(n) {
   return `${sign}${n.toFixed(2)}%`;
 }
 
-function activeSource() {
+function venueSource() {
   return state.market?.source || state.source;
 }
 
-function activeBasis() {
-  return window.FlatlineQuotes.normalizeBasis(state.basis, activeSource());
+function normalizeBasis(basis, source = venueSource()) {
+  if (window.FlatlineRuntime?.normalizeBasis) return window.FlatlineRuntime.normalizeBasis(basis, source);
+  const value = String(basis || "mark").toLowerCase();
+  if (source === "binance") return value === "last" || value === "mid" ? "last" : "mark";
+  return value === "mid" || value === "last" ? "mid" : "mark";
 }
 
-function quoteFor(symbol) {
-  if (state.sim[symbol] != null) {
-    return { price: state.sim[symbol], basis: activeBasis(), requested: activeBasis(), fallback: false, note: "" };
+function selectedQuote(symbol) {
+  const quote = state.quotes[symbol];
+  if (window.FlatlineRuntime?.selectQuote) {
+    return window.FlatlineRuntime.selectQuote(quote, state.basis, venueSource());
   }
-  if (!state.market) {
-    return { price: null, basis: activeBasis(), requested: activeBasis(), fallback: false, note: "" };
-  }
-  return window.FlatlineQuotes.selectQuote(state.market, symbol, activeBasis());
+  const price = state.prices[symbol];
+  return { price: Number.isFinite(price) ? price : null, basis: "mark", wanted: "mark", fallback: false, note: "" };
 }
 
-function livePrices() {
-  const selected = window.FlatlineQuotes.pricesForBasis(
-    state.market || { source: state.source, prices: state.prices, symbols: state.symbols },
-    activeBasis(),
-  );
-  return { ...selected, ...state.sim };
+function applyQuotes() {
+  if (window.FlatlineRuntime?.pricesFromQuotes && Object.keys(state.quotes).length) {
+    const selected = window.FlatlineRuntime.pricesFromQuotes(state.quotes, state.basis, venueSource());
+    state.prices = selected.prices;
+    state.priceNotes = selected.notes;
+    return;
+  }
+  state.priceNotes = {};
 }
 
 function resetTape() {
   state.tape = {};
   state.lastHero = null;
   state.lastCard = {};
-  state.hover = null;
-  pings.reset();
+  pings.resetRefs();
+}
+
+function livePrices() {
+  return { ...state.prices, ...state.sim };
 }
 
 function priceRows() {
@@ -212,10 +221,17 @@ async function fetchMarket() {
   }
   if (!data?.ok) data = await window.FlatlineRuntime.market(state.source);
   if (!data?.ok) throw new Error(data?.error || "feed failed");
+  if (state.market?.source && data.source && state.market.source !== data.source) resetTape();
   state.market = data;
-  state.basis = window.FlatlineQuotes.normalizeBasis(state.basis, data.source || state.source);
-  state.prices = window.FlatlineQuotes.pricesForBasis(data, state.basis);
-  state.symbols = data.symbols || Object.keys(state.prices);
+  state.quotes = data.quotes && typeof data.quotes === "object" ? data.quotes : {};
+  if (!Object.keys(state.quotes).length && data.prices) {
+    for (const [symbol, price] of Object.entries(data.prices)) {
+      const n = Number(price);
+      if (Number.isFinite(n) && n > 0) state.quotes[symbol] = { mark: n, mid: null, last: null };
+    }
+  }
+  applyQuotes();
+  state.symbols = data.symbols || Object.keys(state.quotes);
   state.lastBeat = Date.now();
   return data;
 }
@@ -270,141 +286,29 @@ function flash(el, prev, next) {
   el.classList.add(next > prev ? "tick-up" : "tick-down");
 }
 
-function fitCanvas(canvas) {
-  const ratio = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth || 860;
-  const height = canvas.clientHeight || 200;
-  const w = Math.max(1, Math.round(width * ratio));
-  const h = Math.max(1, Math.round(height * ratio));
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
-  }
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  return { ctx, width, height };
+function cardiacTone() {
+  if (alarmingRows().length) return "flatline";
+  const near = nearestLine();
+  const severity = near?.view?.severity;
+  if (severity === "APPROACHING" || severity === "CRITICAL") return "elevated";
+  return "sinus";
 }
 
 function drawSpark() {
-  const canvas = $("spark");
-  if (!canvas) return;
-  const { ctx, width, height } = fitCanvas(canvas);
-  ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = "#131211";
-  ctx.fillRect(0, 0, width, height);
-
-  const rows = state.tape[state.symbol] || [];
-  const price = livePrices()[state.symbol];
-  const lines = state.alerts.filter((alert) => alert.symbol === state.symbol);
-  const values = rows.map((row) => row.price);
-  if (Number.isFinite(price)) values.push(price);
-  for (const alert of lines) values.push(alert.trigger);
-  if (values.length < 2) {
-    ctx.fillStyle = "#686868";
-    ctx.font = "12px 'OpenMono Kinky', monospace";
-    ctx.fillText("collecting prints", 12, 22);
-    return;
-  }
-
-  let min = Math.min(...values);
-  let max = Math.max(...values);
-  const pad = Math.max((max - min) * 0.18, max * 0.0015, 0.0000001);
-  min -= pad;
-  max += pad;
-  const xAt = (i, n) => 10 + (i / Math.max(1, n - 1)) * (width - 20);
-  const yAt = (value) => 12 + (1 - (value - min) / (max - min)) * (height - 28);
-
-  ctx.strokeStyle = "#262626";
-  ctx.lineWidth = 1;
-  for (let i = 1; i < 4; i += 1) {
-    const y = (height / 4) * i;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
-
-  const beat = (Date.now() % 1400) / 1400;
-  ctx.beginPath();
-  ctx.strokeStyle = "rgba(220, 31, 58, 0.18)";
-  ctx.lineWidth = 1.2;
-  for (let x = 0; x <= width; x += 2) {
-    const t = x / width + beat;
-    const phase = (t * 8) % 1;
-    let y = height * 0.78;
-    if (phase > 0.42 && phase < 0.5) y -= 18;
-    else if (phase >= 0.5 && phase < 0.56) y += 10;
-    if (x === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-
-  if (rows.length) {
-    ctx.beginPath();
-    rows.forEach((row, i) => {
-      const x = xAt(i, rows.length);
-      const y = yAt(row.price);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = "#f2f2f2";
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-
-    const last = rows[rows.length - 1];
-    const lx = xAt(rows.length - 1, rows.length);
-    const ly = yAt(last.price);
-    ctx.fillStyle = "#dc1f3a";
-    ctx.beginPath();
-    ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  for (const alert of lines) {
-    const y = yAt(alert.trigger);
-    ctx.setLineDash([5, 5]);
-    ctx.strokeStyle = alert.direction === "ABOVE" ? "#9ccb7e" : "#ff4258";
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = "#8a8a8a";
-    ctx.font = "11px 'OpenMono Kinky', monospace";
-    ctx.fillText(`${alert.direction.toLowerCase()} ${fmtPrice(alert.trigger)}`, 10, Math.max(12, y - 4));
-  }
-
-  if (state.hover != null && rows[state.hover]) {
-    const row = rows[state.hover];
-    const x = xAt(state.hover, rows.length);
-    ctx.strokeStyle = "#686868";
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
-    ctx.stroke();
-    $("scopeRead").textContent = `${state.symbol}  ${fmtPrice(row.price)}  ·  ${new Date(row.at).toLocaleTimeString()}`;
-  }
+  const scope = window.FlatlineScope;
+  if (!scope) return;
+  scope.update({
+    rows: state.tape[state.symbol] || [],
+    price: livePrices()[state.symbol],
+    lines: state.alerts.filter((alert) => alert.symbol === state.symbol),
+    hover: state.hover,
+    tone: cardiacTone(),
+    symbol: state.symbol,
+  });
 }
 
 function drawAlarmWave() {
-  const canvas = $("alarmWave");
-  if (!canvas || $("overlay").hidden) return;
-  const { ctx, width, height } = fitCanvas(canvas);
-  ctx.clearRect(0, 0, width, height);
-  const t = Date.now() / 180;
-  ctx.beginPath();
-  ctx.strokeStyle = "#ff4258";
-  ctx.lineWidth = 2;
-  for (let x = 0; x <= width; x += 3) {
-    const phase = (x / 46 + t) % (Math.PI * 2);
-    let y = height / 2 + Math.sin(phase) * 8;
-    const spike = (x / width * 6 + t / 3) % 1;
-    if (spike > 0.46 && spike < 0.5) y -= 34;
-    else if (spike >= 0.5 && spike < 0.54) y += 22;
-    if (x === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
+  window.FlatlineScope?.drawEcg($("alarmWave"), true);
 }
 
 function nearestLine() {
@@ -428,11 +332,12 @@ function renderHero() {
     $("tickDelta").className = "tick-delta";
   }
   if (Number.isFinite(price)) state.lastHero = price;
-  const quote = quoteFor(state.symbol);
-  const usedBasis = quote.fallback ? quote.basis : activeBasis();
-  $("sourceKicker").textContent = window.FlatlineQuotes.tapeLabel(activeSource(), usedBasis);
-  $("basisNote").hidden = !quote.note;
-  $("basisNote").textContent = quote.note || "";
+  const picked = selectedQuote(state.symbol);
+  const used = picked.basis || "mark";
+  $("sourceKicker").textContent = `${state.market?.source || state.source} perp · ${used}`;
+  const note = state.sim[state.symbol] ? "" : (picked.note || state.priceNotes[state.symbol] || "");
+  $("basisNote").hidden = !note;
+  $("basisNote").textContent = note;
 
   const near = nearestLine();
   const meter = $("heroMeter");
@@ -467,11 +372,13 @@ function renderHero() {
   document.querySelectorAll("[data-source]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.source === state.source);
   });
-  const alt = window.FlatlineQuotes.altBasis(activeSource());
-  $("basisAlt").textContent = alt;
-  $("basisAlt").dataset.basis = alt;
+  const alt = venueSource() === "binance" ? "last" : "mid";
+  const altBtn = $("basisAlt");
+  altBtn.dataset.basis = alt;
+  altBtn.textContent = alt;
+  const wanted = normalizeBasis(state.basis, venueSource());
   document.querySelectorAll("[data-basis]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.basis === activeBasis());
+    btn.classList.toggle("active", btn.dataset.basis === wanted);
   });
   drawSpark();
 }
@@ -622,7 +529,8 @@ function renderOverlay() {
   overlay.hidden = false;
   document.body.classList.add("alarming");
   $("alarmSymbol").textContent = row.symbol;
-  $("alarmLine").textContent = `${fmtPrice(row.price)} ${quoteFor(row.symbol).basis}  vs  ${row.direction} ${fmtPrice(row.trigger)}`;
+  const used = selectedQuote(row.symbol).basis || "mark";
+  $("alarmLine").textContent = `${fmtPrice(row.price)} ${used}  vs  ${row.direction} ${fmtPrice(row.trigger)}`;
   const started = row.triggered_at_ms || Date.now();
   const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
   const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
@@ -650,7 +558,8 @@ function render() {
   else setLive("beat", "live");
   if (state.market) {
     const src = state.market.fallback_from ? `${state.market.source} fallback` : state.market.source;
-    $("feedMeta").textContent = `${src} · ${state.symbols.length} perps · ${new Date(state.market.fetched_at).toLocaleTimeString()}`;
+    const used = selectedQuote(state.symbol).basis || normalizeBasis(state.basis);
+    $("feedMeta").textContent = `${src} · ${used} · ${state.symbols.length} perps · ${new Date(state.market.fetched_at).toLocaleTimeString()}`;
   }
   renderOverlay();
 }
@@ -660,7 +569,11 @@ async function considerPings() {
   const prices = livePrices();
   const symbols = new Set([state.symbol, ...state.alerts.map((alert) => alert.symbol)]);
   for (const symbol of symbols) {
-    await pings.consider(settings, symbol, prices[symbol], state.alerts, quoteFor(symbol).basis);
+    const picked = selectedQuote(symbol);
+    await pings.consider(settings, symbol, prices[symbol], state.alerts, {
+      basis: picked.basis || "mark",
+      note: state.sim[symbol] ? "" : picked.note || "",
+    });
   }
 }
 
@@ -785,22 +698,29 @@ function bind() {
     btn.addEventListener("click", () => {
       if (state.source === btn.dataset.source) return;
       state.source = btn.dataset.source;
-      state.basis = window.FlatlineQuotes.normalizeBasis(state.basis, state.source);
+      state.basis = normalizeBasis(state.basis, state.source);
       resetTape();
       persist();
       tick();
     });
   });
 
-  $("basisTabs").addEventListener("click", (event) => {
-    const btn = event.target.closest("[data-basis]");
-    if (!btn) return;
-    const next = window.FlatlineQuotes.normalizeBasis(btn.dataset.basis, activeSource());
-    if (next === activeBasis()) return;
-    state.basis = next;
-    resetTape();
-    persist();
-    tick();
+  document.querySelectorAll("[data-basis]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const next = normalizeBasis(btn.dataset.basis, venueSource());
+      if (normalizeBasis(state.basis, venueSource()) === next) return;
+      state.basis = next;
+      resetTape();
+      applyQuotes();
+      persist();
+      try {
+        if (state.alerts.length) await evalBoard();
+        await considerPings();
+      } catch {
+        /* next poll will retry */
+      }
+      render();
+    });
   });
 
   document.querySelectorAll("[data-move]").forEach((btn) => {
@@ -913,17 +833,15 @@ function bind() {
 
   const spark = $("spark");
   const hoverAt = (event) => {
-    const rows = state.tape[state.symbol] || [];
-    if (!rows.length) return;
-    const rect = spark.getBoundingClientRect();
-    const x = (event.clientX - rect.left) / rect.width;
-    state.hover = Math.max(0, Math.min(rows.length - 1, Math.round(x * (rows.length - 1))));
+    const next = window.FlatlineScope?.hoverAt(event.clientX);
+    if (next == null) return;
+    state.hover = next;
     drawSpark();
   };
+  spark.addEventListener("pointerdown", hoverAt);
   spark.addEventListener("pointermove", hoverAt);
   spark.addEventListener("pointerleave", () => {
     state.hover = null;
-    $("scopeRead").textContent = "hover the tape for a print";
     drawSpark();
   });
 
@@ -956,6 +874,15 @@ async function boot() {
   }
   if ("Notification" in window && Notification.permission === "granted") state.ping.browser = true;
   siren.setVolume(state.volume);
+  window.FlatlineScope.mount({
+    spark: $("spark"),
+    ecg: $("ecg"),
+    alarmWave: $("alarmWave"),
+    tip: $("chartTip"),
+    read: $("ecgRead"),
+    fmtPrice,
+  });
+  window.FlatlineScope.start();
   bind();
   render();
   await tick();
@@ -964,11 +891,6 @@ async function boot() {
     if (alarmingRows().length) renderOverlay();
     else drawSpark();
   }, 500);
-  const loop = () => {
-    if (!$("overlay").hidden) drawAlarmWave();
-    requestAnimationFrame(loop);
-  };
-  requestAnimationFrame(loop);
 }
 
 boot();

@@ -1,5 +1,13 @@
 (() => {
+  const SYMBOL_RE = /^[A-Za-z0-9:_-]{1,32}$/;
   let wasmBytes = null;
+
+  function coinFromBinance(symbol) {
+    if (!symbol.endsWith("USDT") || symbol.includes("_")) return null;
+    const base = symbol.slice(0, -4);
+    if (/^1000[A-Z0-9]+$/.test(base)) return `k${base.slice(4)}`;
+    return base;
+  }
 
   async function fetchJson(url, options = {}) {
     const res = await fetch(url, options);
@@ -13,60 +21,189 @@
     return { ok: res.ok, status: res.status, data };
   }
 
+  function finitePrice(value) {
+    if (value == null || value === "") return null;
+    const price = Number(value);
+    return Number.isFinite(price) && price > 0 ? price : null;
+  }
+
+  function normalizeBasis(basis, source) {
+    const value = String(basis || "mark").toLowerCase();
+    if (source === "binance") return value === "last" || value === "mid" ? "last" : "mark";
+    return value === "mid" || value === "last" ? "mid" : "mark";
+  }
+
+  function parseHyperliquidCtxs(payload) {
+    if (!Array.isArray(payload) || payload.length < 2) {
+      throw new Error("Hyperliquid metaAndAssetCtxs unavailable");
+    }
+    const meta = payload[0] && typeof payload[0] === "object" ? payload[0] : {};
+    const ctxs = Array.isArray(payload[1]) ? payload[1] : [];
+    const universe = Array.isArray(meta.universe) ? meta.universe : [];
+    const quotes = {};
+    for (let i = 0; i < universe.length; i += 1) {
+      const name = universe[i]?.name;
+      if (typeof name !== "string" || !SYMBOL_RE.test(name) || name.startsWith("#") || name.startsWith("@")) continue;
+      const ctx = ctxs[i] && typeof ctxs[i] === "object" ? ctxs[i] : {};
+      const mark = finitePrice(ctx.markPx);
+      const mid = finitePrice(ctx.midPx);
+      if (mark == null && mid == null) continue;
+      quotes[name] = { mark, mid, last: null };
+    }
+    return quotes;
+  }
+
+  function parseBinanceMarks(rows) {
+    const quotes = {};
+    for (const row of rows) {
+      const coin = coinFromBinance(String(row?.symbol || ""));
+      const mark = finitePrice(row?.markPrice);
+      if (!coin || !SYMBOL_RE.test(coin) || mark == null) continue;
+      quotes[coin] = { mark, mid: null, last: null };
+    }
+    return quotes;
+  }
+
+  function parseBinanceLast(rows) {
+    const quotes = {};
+    for (const row of rows) {
+      const coin = coinFromBinance(String(row?.symbol || ""));
+      const last = finitePrice(row?.price);
+      if (!coin || !SYMBOL_RE.test(coin) || last == null) continue;
+      quotes[coin] = { mark: null, mid: null, last };
+    }
+    return quotes;
+  }
+
+  function mergeQuotes(...maps) {
+    const quotes = {};
+    for (const map of maps) {
+      for (const [symbol, quote] of Object.entries(map || {})) {
+        const prev = quotes[symbol] || { mark: null, mid: null, last: null };
+        quotes[symbol] = {
+          mark: quote.mark ?? prev.mark,
+          mid: quote.mid ?? prev.mid,
+          last: quote.last ?? prev.last,
+        };
+      }
+    }
+    return quotes;
+  }
+
+  function selectQuote(quote, basis, source) {
+    const wanted = normalizeBasis(basis, source);
+    if (!quote) return { price: null, basis: "mark", wanted, fallback: false, note: "" };
+    if (source === "binance") {
+      if (wanted === "last") {
+        if (quote.last != null) return { price: quote.last, basis: "last", wanted, fallback: false, note: "" };
+        if (quote.mark != null) {
+          return { price: quote.mark, basis: "mark", wanted, fallback: true, note: "last unavailable · using mark" };
+        }
+      }
+      if (quote.mark != null) return { price: quote.mark, basis: "mark", wanted, fallback: false, note: "" };
+      if (quote.last != null) {
+        return { price: quote.last, basis: "last", wanted, fallback: true, note: "mark unavailable · using last" };
+      }
+      return { price: null, basis: "mark", wanted, fallback: false, note: "" };
+    }
+    if (wanted === "mid") {
+      if (quote.mid != null) return { price: quote.mid, basis: "mid", wanted, fallback: false, note: "" };
+      if (quote.mark != null) {
+        return { price: quote.mark, basis: "mark", wanted, fallback: true, note: "mid unavailable · using mark" };
+      }
+    }
+    if (quote.mark != null) return { price: quote.mark, basis: "mark", wanted, fallback: false, note: "" };
+    if (quote.mid != null) {
+      return { price: quote.mid, basis: "mid", wanted, fallback: true, note: "mark unavailable · using mid" };
+    }
+    return { price: null, basis: "mark", wanted, fallback: false, note: "" };
+  }
+
+  function pricesFromQuotes(quotes, basis, source) {
+    const prices = {};
+    const notes = {};
+    for (const [symbol, quote] of Object.entries(quotes || {})) {
+      const picked = selectQuote(quote, basis, source);
+      if (picked.price == null) continue;
+      prices[symbol] = picked.price;
+      if (picked.note) notes[symbol] = picked.note;
+    }
+    return { prices, notes };
+  }
+
+  function marketPayload(source, quotes, extra = {}) {
+    const selected = pricesFromQuotes(quotes, "mark", source);
+    return {
+      ok: true,
+      source,
+      fetched_at: Date.now(),
+      symbols: Object.keys(quotes).sort((a, b) => a.localeCompare(b)),
+      quotes,
+      prices: selected.prices,
+      basis: "mark",
+      ...extra,
+    };
+  }
+
   async function loadHyperliquid() {
-    const quotes = window.FlatlineQuotes;
     const res = await fetchJson("https://api.hyperliquid.xyz/info", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ type: "metaAndAssetCtxs" }),
     });
-    if (!res.ok || !Array.isArray(res.data)) {
-      throw new Error(`Hyperliquid metaAndAssetCtxs unavailable (${res.status})`);
-    }
-    const parsed = quotes.parseHyperliquidMetaAndAssetCtxs(res.data);
-    if (!parsed.symbols.length) throw new Error("Hyperliquid returned no usable perp prices");
-    return {
-      ok: true,
-      source: "hyperliquid",
+    if (!res.ok) throw new Error(`Hyperliquid metaAndAssetCtxs unavailable (${res.status})`);
+    const quotes = parseHyperliquidCtxs(res.data);
+    if (!Object.keys(quotes).length) throw new Error("Hyperliquid returned no usable mark prices");
+    return marketPayload("hyperliquid", quotes, {
       endpoint: "https://api.hyperliquid.xyz/info",
-      default_basis: "mark",
-      fetched_at: Date.now(),
-      ...parsed,
-    };
+    });
   }
 
-  async function loadBinance() {
-    const quotes = window.FlatlineQuotes;
-    const hosts = ["https://fapi.binance.com", "https://www.binance.com"];
+  async function fetchBinanceArray(urls) {
     let lastError = "Binance futures unavailable";
-    for (const host of hosts) {
+    for (const url of urls) {
       try {
-        const [premium, ticker] = await Promise.all([
-          fetchJson(`${host}/fapi/v1/premiumIndex`),
-          fetchJson(`${host}/fapi/v1/ticker/price`),
-        ]);
-        let marks = {};
-        let lasts = {};
-        if (premium.ok && Array.isArray(premium.data)) marks = quotes.parseBinancePremiumIndex(premium.data);
-        if (ticker.ok && Array.isArray(ticker.data)) lasts = quotes.parseBinanceTickerPrice(ticker.data);
-        if (!Object.keys(marks).length && !Object.keys(lasts).length) {
-          lastError = premium.data?.msg || ticker.data?.msg || `Binance ${premium.status}/${ticker.status} from ${host}`;
+        const res = await fetchJson(url);
+        if (!res.ok || !Array.isArray(res.data)) {
+          lastError = res.data?.msg || `Binance ${res.status} from ${url}`;
           continue;
         }
-        return {
-          ok: true,
-          source: "binance",
-          endpoint: `${host}/fapi/v1/premiumIndex`,
-          default_basis: "mark",
-          fetched_at: Date.now(),
-          ...quotes.assembleBinanceQuotes(marks, lasts),
-          note: host.includes("fapi.binance.com") ? "" : "fapi.binance.com was unreachable; using Binance futures mirror",
-        };
+        return { url, rows: res.data };
       } catch (error) {
         lastError = error.message || lastError;
       }
     }
     throw new Error(lastError);
+  }
+
+  async function loadBinance() {
+    const markUrls = [
+      "https://fapi.binance.com/fapi/v1/premiumIndex",
+      "https://www.binance.com/fapi/v1/premiumIndex",
+    ];
+    const lastUrls = [
+      "https://fapi.binance.com/fapi/v1/ticker/price",
+      "https://www.binance.com/fapi/v1/ticker/price",
+    ];
+    const [marks, lasts] = await Promise.allSettled([
+      fetchBinanceArray(markUrls),
+      fetchBinanceArray(lastUrls),
+    ]);
+    const markHit = marks.status === "fulfilled" ? marks.value : null;
+    const lastHit = lasts.status === "fulfilled" ? lasts.value : null;
+    if (!markHit && !lastHit) {
+      throw new Error(marks.reason?.message || lasts.reason?.message || "Binance futures unavailable");
+    }
+    const quotes = mergeQuotes(
+      markHit ? parseBinanceMarks(markHit.rows) : {},
+      lastHit ? parseBinanceLast(lastHit.rows) : {},
+    );
+    if (!Object.keys(quotes).length) throw new Error("Binance returned no usable prices");
+    const endpoint = markHit?.url || lastHit.url;
+    return marketPayload("binance", quotes, {
+      endpoint,
+      note: endpoint.includes("fapi.binance.com") ? "" : "fapi.binance.com was unreachable; using Binance futures mirror",
+    });
   }
 
   async function market(source) {
@@ -207,6 +344,9 @@
     market,
     evaluate,
     postWebhook,
-    coinFromBinance: (...args) => window.FlatlineQuotes.coinFromBinance(...args),
+    coinFromBinance,
+    selectQuote,
+    pricesFromQuotes,
+    normalizeBasis,
   };
 })();
