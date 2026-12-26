@@ -18,7 +18,13 @@ priv fn alert(direction: str, trigger: f64) -> AlertIn {
         latched: false,
         silenced: false,
         snooze_until_ms: 0,
-        triggered_at_ms: 0
+        triggered_at_ms: 0,
+        warn_on: true,
+        warn_pct: 2.0,
+        trailing: false,
+        trail_pct: 2.0,
+        trail_amount: 0.0,
+        peak_price: 0.0
     }
 }
 
@@ -88,7 +94,7 @@ test "ack clears the latch and a later recovery can re-arm" {
     assert !held.alarm
     assert !held.latched
 
-    let recovered = evaluate_alert(still, px("BTC", 101.0), 43, "eval", [], 300000)
+    let recovered = evaluate_alert(still, px("BTC", 104.0), 43, "eval", [], 300000)
     assert !recovered.silenced
     assert !recovered.latched
     assert recovered.state == "ARMED"
@@ -135,11 +141,75 @@ test "danger meter walks from safe to approaching to critical" {
     assert score_of("SAFE", 6.0) == 0
     assert score_of("TRIGGERED", -1.0) == 100
     let near = evaluate_alert(alert("BELOW", 100.0), px("BTC", 101.0), 60, "eval", [], 300000)
-    assert near.severity == "APPROACHING"
+    assert near.severity == "WARNING"
+    assert near.warning
+    assert near.tier == "WARNING"
     assert near.score > 0
     let tight = evaluate_alert(alert("BELOW", 100.0), px("BTC", 100.3), 61, "eval", [], 300000)
-    assert tight.severity == "CRITICAL"
+    assert tight.severity == "WARNING"
+    assert tight.warning
     assert tight.score > near.score
+}
+
+test "warning buffer stays quiet outside the band and breaches cleanly" {
+    let far = alert("BELOW", 100.0)
+    far.warn_pct = 2.0
+    let safe = evaluate_alert(far, px("BTC", 104.0), 62, "eval", [], 300000)
+    assert !safe.warning
+    assert safe.tier == "SAFE"
+    assert safe.severity == "SAFE"
+
+    let already = alert("BELOW", 100.0)
+    let hit = evaluate_alert(already, px("BTC", 99.0), 63, "eval", [], 300000)
+    assert hit.crossed
+    assert hit.alarm
+    assert hit.tier == "BREACHED"
+    assert !hit.warning
+
+    let ids: Vec<str> = []
+    ids.push("a1")
+    let held = alert("BELOW", 100.0)
+    held.latched = true
+    held.triggered_at_ms = 63
+    let acked = evaluate_alert(held, px("BTC", 99.0), 64, "ack", ids, 300000)
+    assert acked.silenced
+    assert !acked.alarm
+    assert acked.state == "SILENCED"
+}
+
+test "trailing line ratchets with the peak and never loosens" {
+    assert ratchet_extreme("BELOW", 100.0, 110.0) == 110.0
+    assert ratchet_extreme("BELOW", 110.0, 105.0) == 110.0
+    assert ratchet_extreme("ABOVE", 100.0, 90.0) == 90.0
+    assert ratchet_extreme("ABOVE", 90.0, 95.0) == 90.0
+    let up = trail_line("BELOW", 110.0, 2.0, 0.0)
+    assert up > 107.7 && up < 107.9
+    let live = effective_trigger("BELOW", 100.0, true, 110.0, 2.0, 0.0)
+    assert live > 107.7 && live < 107.9
+    let held = effective_trigger("BELOW", 100.0, true, 101.0, 2.0, 0.0)
+    assert held == 100.0
+    let short = effective_trigger("ABOVE", 100.0, true, 90.0, 2.0, 0.0)
+    assert short > 91.7 && short < 91.9
+
+    let trail = alert("BELOW", 100.0)
+    trail.trailing = true
+    trail.trail_pct = 2.0
+    trail.peak_price = 100.0
+    let rise = evaluate_alert(trail, px("BTC", 120.0), 70, "eval", [], 300000)
+    assert rise.peak_price == 120.0
+    assert rise.effective_trigger > 117.5 && rise.effective_trigger < 117.7
+    assert !rise.crossed
+
+    let pulled = alert("BELOW", 100.0)
+    pulled.trailing = true
+    pulled.trail_pct = 2.0
+    pulled.peak_price = rise.peak_price
+    let dip = evaluate_alert(pulled, px("BTC", 118.0), 71, "eval", [], 300000)
+    assert dip.peak_price == 120.0
+    assert dip.effective_trigger > 117.5
+    let breach = evaluate_alert(pulled, px("BTC", 117.0), 72, "eval", [], 300000)
+    assert breach.crossed
+    assert breach.alarm
 }
 
 test "distance is signed room to the trigger" {

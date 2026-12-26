@@ -57,7 +57,18 @@
       const mark = finitePrice(ctx.markPx);
       const mid = finitePrice(ctx.midPx);
       if (mark == null && mid == null) continue;
-      quotes[name] = { mark, mid, last: null };
+      const funding = Number(ctx.funding);
+      const hourly = Number.isFinite(funding) ? funding : null;
+      quotes[name] = {
+        mark,
+        mid,
+        last: null,
+        funding: hourly,
+        fundingRate: hourly,
+        fundingHourly: hourly,
+        funding8h: hourly == null ? null : hourly * 8,
+        fundingAnnual: hourly == null ? null : hourly * 24 * 365,
+      };
     }
     return quotes;
   }
@@ -68,7 +79,18 @@
       const coin = coinFromBinance(String(row?.symbol || ""));
       const mark = finitePrice(row?.markPrice);
       if (!coin || !SYMBOL_RE.test(coin) || mark == null) continue;
-      quotes[coin] = { mark, mid: null, last: null };
+      const rate = Number(row?.lastFundingRate);
+      const eight = Number.isFinite(rate) ? rate : null;
+      quotes[coin] = {
+        mark,
+        mid: null,
+        last: null,
+        funding: eight,
+        fundingRate: eight,
+        fundingHourly: eight == null ? null : eight / 8,
+        funding8h: eight,
+        fundingAnnual: eight == null ? null : eight * 3 * 365,
+      };
     }
     return quotes;
   }
@@ -93,6 +115,11 @@
           mark: quote.mark ?? prev.mark,
           mid: quote.mid ?? prev.mid,
           last: quote.last ?? prev.last,
+          funding: quote.funding ?? prev.funding ?? null,
+          fundingRate: quote.fundingRate ?? prev.fundingRate ?? quote.funding ?? prev.funding ?? null,
+          fundingHourly: quote.fundingHourly ?? prev.fundingHourly ?? null,
+          funding8h: quote.funding8h ?? prev.funding8h ?? null,
+          fundingAnnual: quote.fundingAnnual ?? prev.fundingAnnual ?? null,
         };
       }
     }
@@ -173,7 +200,21 @@
     const mark = finitePrice(ctx.markPx);
     const mid = finitePrice(ctx.midPx);
     if (mark == null && mid == null) return null;
-    return { symbol: coin, quote: { mark, mid, last: null } };
+    const funding = Number(ctx.funding);
+    const hourly = Number.isFinite(funding) ? funding : null;
+    return {
+      symbol: coin,
+      quote: {
+        mark,
+        mid,
+        last: null,
+        funding: hourly,
+        fundingRate: hourly,
+        fundingHourly: hourly,
+        funding8h: hourly == null ? null : hourly * 8,
+        fundingAnnual: hourly == null ? null : hourly * 24 * 365,
+      },
+    };
   }
 
   function parseBinanceMarkPriceArr(payload) {
@@ -185,7 +226,16 @@
       const coin = coinFromBinance(String(row?.symbol || row?.s || ""));
       const mark = finitePrice(row?.markPrice ?? row?.p);
       if (!coin || !SYMBOL_RE.test(coin) || mark == null) continue;
-      quotes[coin] = { mark };
+      const rate = Number(row?.r);
+      const eight = Number.isFinite(rate) ? rate : null;
+      quotes[coin] = {
+        mark,
+        funding: eight,
+        fundingRate: eight,
+        fundingHourly: eight == null ? null : eight / 8,
+        funding8h: eight,
+        fundingAnnual: eight == null ? null : eight * 3 * 365,
+      };
     }
     return quotes;
   }
@@ -216,11 +266,15 @@
 
   function applyQuotePatch(prev, patch) {
     const base = prev && typeof prev === "object" ? prev : { mark: null, mid: null, last: null };
-    return {
+    const next = {
       mark: Object.prototype.hasOwnProperty.call(patch || {}, "mark") ? patch.mark : base.mark ?? null,
       mid: Object.prototype.hasOwnProperty.call(patch || {}, "mid") ? patch.mid : base.mid ?? null,
       last: Object.prototype.hasOwnProperty.call(patch || {}, "last") ? patch.last : base.last ?? null,
     };
+    for (const key of ["funding", "fundingRate", "fundingHourly", "funding8h", "fundingAnnual"]) {
+      next[key] = Object.prototype.hasOwnProperty.call(patch || {}, key) ? patch[key] : base[key] ?? null;
+    }
+    return next;
   }
 
   async function loadHyperliquid() {

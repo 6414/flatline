@@ -6,6 +6,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { coinFromBinance, binanceSymbol, assertPublicWebhook, isPrivateIp } from "../local-server.mjs";
 import {
+  defaultTrigger,
+  effectiveTrigger,
+  formatNotify,
+  fundingAgainstSide,
+  fundingView,
+  normalizeAddress,
+  parseClearinghouseState,
+  ratchetExtreme,
+  trailLine,
+  wickMove,
+} from "../safety.mjs";
+import {
   acceptFresher,
   applyQuotePatch,
   mergeQuotes,
@@ -36,7 +48,7 @@ test("Hyperliquid metaAndAssetCtxs parsing keeps mark and nullable mid", () => {
   const quotes = parseHyperliquidCtxs([
     { universe: [{ name: "BTC" }, { name: "MATIC" }, { name: "ETH" }, { name: "BAD" }] },
     [
-      { markPx: "50068.0", midPx: "50064.5" },
+      { markPx: "50068.0", midPx: "50064.5", funding: "0.0001" },
       { markPx: "0.42", midPx: null },
       { markPx: "1800.5", midPx: "NaN" },
       { markPx: "nope", midPx: null },
@@ -44,6 +56,9 @@ test("Hyperliquid metaAndAssetCtxs parsing keeps mark and nullable mid", () => {
   ]);
   assert.equal(quotes.BTC.mark, 50068);
   assert.equal(quotes.BTC.mid, 50064.5);
+  assert.equal(quotes.BTC.fundingRate, 0.0001);
+  assert.equal(quotes.BTC.fundingHourly, 0.0001);
+  assert.equal(quotes.BTC.funding8h, 0.0008);
   assert.equal(quotes.MATIC.mark, 0.42);
   assert.equal(quotes.MATIC.mid, null);
   assert.equal(quotes.ETH.mid, null);
@@ -67,7 +82,7 @@ test("midPx null falls back to mark without dropping the coin", () => {
 
 test("Binance premiumIndex mark parsing and last-price merge", () => {
   const marks = parseBinanceMarks([
-    { symbol: "BTCUSDT", markPrice: "50059.40" },
+    { symbol: "BTCUSDT", markPrice: "50059.40", lastFundingRate: "0.0008" },
     { symbol: "1000PEPEUSDT", markPrice: "0.0123" },
     { symbol: "ETHUSDT", markPrice: "nope" },
   ]);
@@ -78,6 +93,9 @@ test("Binance premiumIndex mark parsing and last-price merge", () => {
   const quotes = mergeQuotes(marks, lasts);
   assert.equal(quotes.BTC.mark, 50059.4);
   assert.equal(quotes.BTC.last, 50061.1);
+  assert.equal(quotes.BTC.fundingRate, 0.0008);
+  assert.equal(quotes.BTC.funding8h, 0.0008);
+  assert.equal(quotes.BTC.fundingHourly, 0.0001);
   assert.equal(quotes.kPEPE.mark, 0.0123);
   assert.equal(quotes.ETH, undefined);
 });
@@ -93,11 +111,12 @@ test("browser feed uses metaAndAssetCtxs and Binance mark", () => {
 test("Hyperliquid activeAssetCtx WS parsing keeps mark and nullable mid", () => {
   const live = parseHyperliquidActiveAssetCtx({
     channel: "activeAssetCtx",
-    data: { coin: "BTC", ctx: { markPx: "50546.0", midPx: "50544.5" } },
+    data: { coin: "BTC", ctx: { markPx: "50546.0", midPx: "50544.5", funding: "0.00012" } },
   });
   assert.equal(live.symbol, "BTC");
   assert.equal(live.quote.mark, 50546);
   assert.equal(live.quote.mid, 50544.5);
+  assert.equal(live.quote.fundingRate, 0.00012);
   const missingMid = parseHyperliquidActiveAssetCtx({
     channel: "activeAssetCtx",
     data: { coin: "MATIC", ctx: { markPx: "0.42", midPx: null } },
@@ -113,12 +132,14 @@ test("Hyperliquid activeAssetCtx WS parsing keeps mark and nullable mid", () => 
 
 test("Binance markPrice@arr@1s WS array parsing maps USDT perps", () => {
   const quotes = parseBinanceMarkPriceArr([
-    { e: "markPriceUpdate", s: "BTCUSDT", p: "50519.82", st: 1 },
+    { e: "markPriceUpdate", s: "BTCUSDT", p: "50519.82", r: "0.0008", st: 1 },
     { e: "markPriceUpdate", s: "1000PEPEUSDT", p: "0.0123", st: 1 },
     { e: "markPriceUpdate", s: "ETHUSD_PERP", p: "1800", st: 2 },
     { e: "markPriceUpdate", s: "ETHUSDT", p: "nope", st: 1 },
   ]);
   assert.equal(quotes.BTC.mark, 50519.82);
+  assert.equal(quotes.BTC.fundingRate, 0.0008);
+  assert.equal(quotes.BTC.fundingHourly, 0.0001);
   assert.equal(quotes.kPEPE.mark, 0.0123);
   assert.equal(quotes.ETH, undefined);
   const wrapped = parseBinanceMarkPriceArr({
@@ -135,9 +156,10 @@ test("older timestamp or sequence cannot overwrite a newer quote", () => {
   assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 250, seq: 3 }), false);
   assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 200, seq: 4 }), true);
   assert.equal(acceptFresher({ at: 200, seq: 4 }, { at: 250, seq: 5 }), true);
-  const kept = applyQuotePatch({ mark: 100, mid: 101, last: null }, { mark: 102 });
+  const kept = applyQuotePatch({ mark: 100, mid: 101, last: null, fundingRate: 0.0001, fundingHourly: 0.0001 }, { mark: 102 });
   assert.equal(kept.mark, 102);
   assert.equal(kept.mid, 101);
+  assert.equal(kept.fundingRate, 0.0001);
   const cleared = applyQuotePatch({ mark: 0.42, mid: 0.43, last: null }, { mark: 0.42, mid: null, last: null });
   assert.equal(cleared.mid, null);
 });
@@ -362,6 +384,13 @@ test("live server serves the app, Hyperliquid prices, and Blood eval", async () 
     assert.match(html, /basisTabs/);
     assert.match(html, /data-basis="mark"/);
     assert.match(html, /stream\.js/);
+    assert.match(html, /walletDrawer/);
+    assert.match(html, /channelDrawer/);
+    assert.match(html, /incidentLog/);
+    assert.match(html, /safety\.js/);
+    assert.match(html, /overnight\.js/);
+    assert.match(html, /manifest.webmanifest/);
+    assert.match(html, /watch247Drawer/);
 
     const blocked = await fetch(`http://127.0.0.1:${port}/api/webhook`, {
       method: "POST",
@@ -380,6 +409,9 @@ test("live server serves the app, Hyperliquid prices, and Blood eval", async () 
     assert.ok(market.prices.BTC > 0);
     assert.ok(market.quotes.BTC.mark > 0);
     assert.ok(market.quotes.BTC.mid == null || market.quotes.BTC.mid > 0);
+    assert.equal(typeof market.quotes.BTC.fundingRate, "number");
+    assert.equal(typeof market.quotes.BTC.fundingHourly, "number");
+    assert.equal(typeof market.quotes.BTC.fundingAnnual, "number");
     assert.equal(market.prices.BTC, market.quotes.BTC.mark);
     assert.ok(market.symbols.includes("HYPE"));
 
@@ -402,7 +434,113 @@ test("live server serves the app, Hyperliquid prices, and Blood eval", async () 
     }).then((res) => res.json());
     assert.equal(evaluated.ok, true);
     assert.equal(evaluated.alerts[0].alarm, true);
+
+    const badWallet = await fetch(`http://127.0.0.1:${port}/api/hyperliquid/positions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ address: "not-an-address" }),
+    });
+    assert.equal(badWallet.status, 400);
+
+    const positions = await fetch(`http://127.0.0.1:${port}/api/hyperliquid/positions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ address: "0x0000000000000000000000000000000000000000" }),
+    }).then((res) => res.json());
+    assert.equal(positions.ok, true);
+    assert.equal(Array.isArray(positions.positions), true);
+
+    const badNotify = await fetch(`http://127.0.0.1:${port}/api/notify`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ channel: "telegram", config: { botToken: "nope", chatId: "1" }, payload: { title: "x" } }),
+    });
+    assert.equal(badNotify.status, 400);
   } finally {
     child.kill("SIGTERM");
   }
+});
+
+test("clearinghouseState parser normalizes long and short perps", () => {
+  assert.equal(normalizeAddress("0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD"), "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd");
+  assert.equal(normalizeAddress("0x123"), null);
+  const positions = parseClearinghouseState({
+    assetPositions: [
+      { position: { coin: "BTC", szi: "0.5", entryPx: "100", liquidationPx: "80", leverage: { value: 8 }, unrealizedPnl: "1.2", marginUsed: "10" } },
+      { position: { coin: "ETH", szi: "-2", entryPx: "2000", liquidationPx: "2400", leverage: { value: 5 }, unrealizedPnl: "-3", marginUsed: "20" } },
+      { position: { coin: "SOL", szi: "0", entryPx: "100", liquidationPx: "80" } },
+    ],
+  });
+  assert.equal(positions.length, 2);
+  assert.equal(positions[0].side, "long");
+  assert.equal(positions[0].size, 0.5);
+  assert.equal(positions[1].side, "short");
+  assert.equal(positions[1].liquidationPx, 2400);
+  const longTrigger = defaultTrigger(positions[0], 2);
+  assert.ok(longTrigger > 80 && longTrigger < 82);
+  const shortTrigger = defaultTrigger(positions[1], 2);
+  assert.ok(shortTrigger > 2350 && shortTrigger < 2353);
+});
+
+test("trailing ratchet never loosens and warning math stays consistent", () => {
+  assert.equal(ratchetExtreme("BELOW", 100, 110), 110);
+  assert.equal(ratchetExtreme("BELOW", 110, 105), 110);
+  assert.equal(ratchetExtreme("ABOVE", 100, 90), 90);
+  assert.equal(trailLine("BELOW", 110, 2, 0), 107.8);
+  assert.equal(effectiveTrigger("BELOW", 100, true, 110, 2, 0), 107.8);
+  assert.equal(effectiveTrigger("BELOW", 100, true, 101, 2, 0), 100);
+  assert.equal(effectiveTrigger("ABOVE", 100, true, 90, 2, 0), 91.8);
+  const warn = evalEngine({
+    op: "eval",
+    now_ms: 30,
+    prices: [{ symbol: "BTC", price: 101 }],
+    alerts: [{ id: "w1", symbol: "BTC", direction: "BELOW", trigger: 100, warn_on: true, warn_pct: 2 }],
+  });
+  assert.equal(warn.alerts[0].warning, true);
+  assert.equal(warn.alerts[0].tier, "WARNING");
+  assert.equal(warn.alerts[0].alarm, false);
+  const trail = evalEngine({
+    op: "eval",
+    now_ms: 31,
+    prices: [{ symbol: "BTC", price: 120 }],
+    alerts: [{ id: "t1", symbol: "BTC", direction: "BELOW", trigger: 100, trailing: true, trail_pct: 2, peak_price: 100 }],
+  });
+  assert.equal(trail.alerts[0].peak_price, 120);
+  assert.ok(trail.alerts[0].effective_trigger > 117.5 && trail.alerts[0].effective_trigger < 117.7);
+});
+
+test("funding and wick detectors flag spikes, flips, and 1m ranges", () => {
+  const hl = fundingView(0.0001, "hyperliquid");
+  assert.equal(hl.fundingHourly, 0.0001);
+  assert.equal(hl.fundingAnnual, 0.0001 * 24 * 365);
+  const bn = fundingView(0.0008, "binance");
+  assert.equal(bn.funding8h, 0.0008);
+  assert.equal(bn.fundingHourly, 0.0001);
+  assert.equal(fundingAgainstSide(0.0002, "BELOW"), true);
+  assert.equal(fundingAgainstSide(-0.0002, "ABOVE"), true);
+  assert.equal(fundingAgainstSide(0.0002, "ABOVE"), false);
+  const now = 1_000_000;
+  const wick = wickMove([
+    { at: now - 50_000, price: 100 },
+    { at: now - 10_000, price: 103 },
+    { at: now, price: 101 },
+  ], now, 60_000);
+  assert.ok(wick.rangePct > 2.9 && wick.rangePct < 3.1);
+});
+
+test("notification payloads format telegram, ntfy, pushover, and webhook", () => {
+  const telegram = formatNotify("telegram", { botToken: "123456:ABC_def", chatId: "99" }, { title: "FLATLINE", body: "breach", kind: "alarm" });
+  assert.equal(telegram.url, "https://api.telegram.org/bot123456:ABC_def/sendMessage");
+  assert.match(telegram.body, /"chat_id":"99"/);
+  const ntfy = formatNotify("ntfy", { topicUrl: "https://ntfy.sh/flatline-test" }, { title: "warn", body: "near", kind: "warning" });
+  assert.equal(ntfy.headers.priority, "4");
+  const ntfyHard = formatNotify("ntfy", { topicUrl: "https://ntfy.sh/flatline-test" }, { title: "lost", body: "feed", kind: "disconnect" });
+  assert.equal(ntfyHard.headers.priority, "5");
+  const pushover = formatNotify("pushover", { appToken: "app", userKey: "user" }, { title: "breach", body: "line", kind: "alarm" });
+  assert.match(pushover.body, /priority=2/);
+  assert.match(pushover.body, /retry=30/);
+  assert.match(pushover.body, /expire=600/);
+  const hook = formatNotify("webhook", { url: "https://example.com/hook" }, { title: "ping", body: "move", kind: "move", symbol: "BTC", price: 1 });
+  assert.equal(hook.webhook, true);
+  assert.match(hook.body, /"symbol":"BTC"/);
 });

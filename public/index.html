@@ -9,6 +9,10 @@
     <meta name="description" content="FLATLINE is a Blood-built sleep alarm for perpetual futures. A latched red alert fires when price crosses your line." />
     <title>FLATLINE — perp sleep alarm</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23090909'/%3E%3Cpath d='M16 4c4 6 8 9 8 14a8 8 0 1 1-16 0c0-5 4-8 8-14z' fill='%23dc1f3a'/%3E%3C/svg%3E" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="FLATLINE" />
     <link rel="preload" href="/fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/openmono-kinky-400i.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/openmono-brand-700.woff2" as="font" type="font/woff2" crossorigin />
@@ -32,7 +36,15 @@
         <span class="stamp">red</span> and stays red until you hold to silence.
       </p>
       <p class="warn">built in Blood. early pre-alpha language. not financial advice.</p>
-      <p class="feed" id="feedMeta">waiting on a print</p>
+      <div class="status-strip" id="statusStrip">
+        <p class="feed" id="feedMeta">waiting on a print</p>
+        <button class="pill-btn" id="wakeToggle" type="button">wake lock</button>
+        <span class="pill" id="wakeStatus">wake lock off</span>
+        <span class="pill" id="fundRead">funding —</span>
+        <span class="pill" id="watchStatus">BROWSER ONLY</span>
+      </div>
+      <p class="banner" id="warnBanner" hidden></p>
+      <p class="banner lost" id="feedLost" hidden>feed lost</p>
     </header>
 
     <main>
@@ -115,6 +127,18 @@
               <span>liquidation note <em>optional</em></span>
               <input id="note" maxlength="80" placeholder="liq 46,200 · 8x" />
             </label>
+            <div class="checks wide">
+              <label><input id="warnOn" type="checkbox" checked /> warning buffer</label>
+              <label><input id="trailOn" type="checkbox" /> trailing line</label>
+            </div>
+            <label class="field">
+              <span>warn %</span>
+              <input id="warnPct" inputmode="decimal" value="2" />
+            </label>
+            <label class="field">
+              <span>trail %</span>
+              <input id="trailPct" inputmode="decimal" value="2" />
+            </label>
             <button class="stamp-btn" type="submit">arm this line</button>
           </form>
         </div>
@@ -126,7 +150,140 @@
           <p id="boardMeta">no lines yet. set a trigger before you sleep.</p>
         </div>
         <div class="stage">
+          <div class="row-actions">
+            <button class="text-btn" id="armAll" type="button">arm all</button>
+            <button class="text-btn" id="disarmAll" type="button">disarm all</button>
+          </div>
           <div id="alerts" class="alerts"></div>
+        </div>
+      </section>
+
+      <section class="band drawers">
+        <div class="rail">
+          <h2>overnight</h2>
+          <p class="rail-copy">wallet sync, off-screen channels, morning review, and saved watchlists stay folded until you need them.</p>
+        </div>
+        <div class="stage">
+          <details class="drawer" id="watch247Drawer">
+            <summary>24/7 watch / apps</summary>
+            <p class="fine">server watch keeps evaluating after the phone locks or the tab closes. pair it with Pushover emergency, ntfy urgent, or Telegram so a locked screen can still wake you.</p>
+            <div class="checks"><label><input id="serverWatchOn" type="checkbox" /> server 24/7 watch</label></div>
+            <label class="field">
+              <span>repeat emergency ping every N minutes <em>0 = off</em></span>
+              <input id="repeatMinutes" inputmode="decimal" value="5" />
+            </label>
+            <label class="field wide">
+              <span>watch key</span>
+              <input id="watchKey" type="text" autocomplete="off" spellcheck="false" />
+            </label>
+            <div class="row-actions">
+              <button class="text-btn" id="copyWatchKey" type="button">copy watch key</button>
+              <button class="text-btn" id="restoreWatchKey" type="button">restore watch key</button>
+            </div>
+            <p class="fine" id="watchSyncStatus"></p>
+            <p class="fine">desktop app for Mac, Windows, and Linux: <a id="desktopReleaseLink" href="https://github.com/6414/flatline/releases">github.com/6414/flatline/releases</a>. the desktop app lives in the menu bar / system tray and can keep watching with the display off.</p>
+          </details>
+
+          <details class="drawer" id="walletDrawer">
+            <summary>wallet sync</summary>
+            <p class="fine">paste a public 0x address. read-only. no private keys.</p>
+            <label class="field">
+              <span>hyperliquid wallet</span>
+              <input id="walletAddress" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>safety buffer %</span>
+              <input id="walletBuffer" inputmode="decimal" value="2" />
+            </label>
+            <label class="checks"><input id="walletRemember" type="checkbox" /> remember address</label>
+            <div class="row-actions">
+              <button class="text-btn" id="walletFetch" type="button">fetch positions</button>
+              <button class="text-btn" id="walletArmAll" type="button">arm all imported</button>
+            </div>
+            <p class="fine" id="walletStatus"></p>
+            <div id="walletPositions" class="import-list"></div>
+          </details>
+
+          <details class="drawer" id="channelDrawer">
+            <summary>off-screen alerts</summary>
+            <label class="field wide">
+              <span>telegram bot token</span>
+              <input id="tgToken" type="password" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>telegram chat id</span>
+              <input id="tgChat" type="text" autocomplete="off" />
+            </label>
+            <label class="field wide">
+              <span>ntfy topic url</span>
+              <input id="ntfyUrl" type="url" placeholder="https://ntfy.sh/your-topic" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>ntfy token <em>optional</em></span>
+              <input id="ntfyToken" type="password" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>pushover app token</span>
+              <input id="poToken" type="password" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>pushover user key</span>
+              <input id="poUser" type="password" autocomplete="off" />
+            </label>
+            <div class="row-actions">
+              <button class="text-btn" data-test-channel="telegram" type="button">test telegram</button>
+              <button class="text-btn" data-test-channel="ntfy" type="button">test ntfy</button>
+              <button class="text-btn" data-test-channel="pushover" type="button">test pushover</button>
+              <button class="text-btn" data-test-channel="webhook" type="button">test webhook</button>
+            </div>
+            <p class="fine" id="channelStatus"></p>
+          </details>
+
+          <details class="drawer" id="watchDrawer">
+            <summary>funding, wick, and feed guard</summary>
+            <div class="checks">
+              <label><input id="fundOn" type="checkbox" /> funding spike ping</label>
+              <label><input id="wickOn" type="checkbox" /> 1-minute wick ping</label>
+              <label><input id="feedGuard" type="checkbox" checked /> feed-lost alarm</label>
+              <label><input id="escalateOn" type="checkbox" checked /> escalating siren volume</label>
+              <label><input id="holdDisarm" type="checkbox" checked /> hold to disarm</label>
+            </div>
+            <label class="field">
+              <span>funding threshold %/hr</span>
+              <input id="fundThr" inputmode="decimal" value="0.05" />
+            </label>
+            <label class="field">
+              <span>wick move %</span>
+              <input id="wickPct" inputmode="decimal" value="2.5" />
+            </label>
+            <label class="field">
+              <span>feed-lost timeout s</span>
+              <input id="feedTimeout" inputmode="decimal" value="15" />
+            </label>
+          </details>
+
+          <details class="drawer" id="presetDrawer">
+            <summary>watchlist presets</summary>
+            <label class="field">
+              <span>preset name</span>
+              <input id="presetName" maxlength="40" placeholder="overnight majors" />
+            </label>
+            <div class="row-actions">
+              <button class="text-btn" id="presetSave" type="button">save preset</button>
+            </div>
+            <div id="presetList" class="import-list"></div>
+          </details>
+
+          <details class="drawer" id="logDrawer">
+            <summary>morning review</summary>
+            <p class="fine" id="logSummary">no overnight events yet.</p>
+            <div class="row-actions">
+              <button class="text-btn" id="logJson" type="button">export json</button>
+              <button class="text-btn" id="logCsv" type="button">export csv</button>
+              <button class="text-btn" id="logClear" type="button">clear log</button>
+            </div>
+            <ol class="log" id="incidentLog"></ol>
+          </details>
         </div>
       </section>
 
@@ -213,6 +370,8 @@
     </div>
 
     <script src="/engine.js"></script>
+    <script src="/safety.js"></script>
+    <script src="/overnight.js"></script>
     <script src="/stream.js"></script>
     <script src="/alarm.js"></script>
     <script src="/ping.js"></script>

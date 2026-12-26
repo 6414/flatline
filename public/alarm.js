@@ -15,6 +15,8 @@
       this.kind = "klaxon";
       this.volume = 0.86;
       this.playing = false;
+      this.escalate = true;
+      this.feedPlaying = false;
     }
 
     names() {
@@ -40,7 +42,11 @@
 
     setVolume(value) {
       this.volume = Math.max(0, Math.min(1, Number(value) || 0));
-      if (this.master) this.master.gain.value = this.volume;
+      if (this.master && !this.playing) this.master.gain.value = this.volume;
+    }
+
+    setEscalate(on) {
+      this.escalate = Boolean(on);
     }
 
     setKind(kind) {
@@ -77,6 +83,14 @@
       this.stop();
       this.playing = true;
       this.kind = kind;
+      const now = this.ctx.currentTime;
+      this.master.gain.cancelScheduledValues(now);
+      if (this.escalate) {
+        this.master.gain.setValueAtTime(Math.max(0.35, this.volume * 0.38), now);
+        this.master.gain.linearRampToValueAtTime(this.volume, now + 22);
+      } else {
+        this.master.gain.setValueAtTime(this.volume, now);
+      }
       if (kind === "airraid") this.airraid();
       else if (kind === "pulse") this.pulse();
       else if (kind === "buzzer") this.buzzer();
@@ -143,6 +157,46 @@
       };
       tick();
       this.timer = setInterval(tick, 90);
+    }
+
+    async warningChime() {
+      await this.unlock();
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 520;
+      gain.gain.value = 0.0001;
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      const now = this.ctx.currentTime;
+      gain.gain.exponentialRampToValueAtTime(0.05, now + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.45);
+      osc.start(now);
+      osc.stop(now + 0.48);
+    }
+
+    async feedLost() {
+      await this.unlock();
+      if (this.feedPlaying) return;
+      this.feedPlaying = true;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "square";
+      osc.frequency.value = 740;
+      gain.gain.value = 0.0001;
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      const now = this.ctx.currentTime;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.28);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
+      osc.start(now);
+      osc.stop(now + 0.5);
+      setTimeout(() => {
+        this.feedPlaying = false;
+      }, 900);
     }
 
     buzzer() {

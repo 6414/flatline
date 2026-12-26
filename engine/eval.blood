@@ -30,6 +30,49 @@ pub fn distance_pct(direction: str, price: f64, trigger: f64) -> f64 {
     }
 }
 
+/// BELOW trails a rising peak. ABOVE trails a falling trough.
+pub fn ratchet_extreme(direction: str, extreme: f64, price: f64) -> f64 {
+    if !finite_price(price) { return extreme }
+    if !finite_price(extreme) { return price }
+    if norm_direction(direction) == "ABOVE" {
+        if price < extreme { price } else { extreme }
+    } else if price > extreme {
+        price
+    } else {
+        extreme
+    }
+}
+
+/// Trailed line from the peak or trough. Dollar distance wins when it is positive.
+pub fn trail_line(direction: str, extreme: f64, trail_pct: f64, trail_amount: f64) -> f64 {
+    if !finite_price(extreme) { return 0.0 }
+    if trail_amount > 0.0 {
+        if norm_direction(direction) == "ABOVE" { return extreme + trail_amount }
+        let next = extreme - trail_amount
+        if next > 0.0 { return next } else { return 0.0 }
+    }
+    let pct = if trail_pct > 0.0 { trail_pct } else { 2.0 }
+    if norm_direction(direction) == "ABOVE" {
+        extreme * (1.0 + pct / 100.0)
+    } else {
+        extreme * (1.0 - pct / 100.0)
+    }
+}
+
+/// The live line never loosens: BELOW only ratchets up, ABOVE only ratchets down.
+pub fn effective_trigger(direction: str, base: f64, trailing: bool, extreme: f64, trail_pct: f64, trail_amount: f64) -> f64 {
+    if !trailing || !finite_price(base) { return base }
+    let trailed = trail_line(direction, extreme, trail_pct, trail_amount)
+    if !finite_price(trailed) { return base }
+    if norm_direction(direction) == "ABOVE" {
+        if trailed < base { trailed } else { base }
+    } else if trailed > base {
+        trailed
+    } else {
+        base
+    }
+}
+
 priv fn severity_of(latched: bool, silenced: bool, has_price: bool, room_pct: f64) -> str {
     if latched && !silenced { return "TRIGGERED" }
     if !has_price { return "NO_PRICE" }
@@ -40,6 +83,11 @@ priv fn severity_of(latched: bool, silenced: bool, has_price: bool, room_pct: f6
 
 pub fn score_of(severity: str, room_pct: f64) -> u64 {
     if severity == "TRIGGERED" { return 100 }
+    if severity == "WARNING" && room_pct > 0.0 {
+        let raw = (SAFE_ROOM_PCT - room_pct) / SAFE_ROOM_PCT * 99.0
+        let n = raw.to_u64()
+        if n > 99 { 99 } else if n < 1 { 1 } else { n }
+    }
     if severity == "NO_PRICE" { return 0 }
     if room_pct <= 0.0 { return 99 }
     if room_pct >= SAFE_ROOM_PCT { return 0 }
@@ -65,8 +113,9 @@ priv fn id_listed(ids: Vec<str>, id: str) -> bool {
 }
 
 priv fn rank_severity(severity: str) -> u64 {
-    if severity == "TRIGGERED" { return 4 }
-    if severity == "CRITICAL" { return 3 }
+    if severity == "TRIGGERED" { return 5 }
+    if severity == "CRITICAL" { return 4 }
+    if severity == "WARNING" { return 3 }
     if severity == "APPROACHING" { return 2 }
     if severity == "NO_PRICE" { return 1 }
     0
@@ -91,8 +140,16 @@ pub fn evaluate_alert(alert: AlertIn, prices: Vec<PriceIn>, now_ms: u64, op: str
     let found = find_price(prices, alert.symbol)
     let has_price = found is .Some(_)
     let price = found ?? 0.0
-    let hit = has_price && crossed(direction, price, alert.trigger)
-    let room = if has_price { distance_pct(direction, price, alert.trigger) } else { 0.0 }
+    let peak = if alert.trailing && has_price {
+        ratchet_extreme(direction, alert.peak_price, price)
+    } else {
+        alert.peak_price
+    }
+    let line = effective_trigger(direction, alert.trigger, alert.trailing, peak, alert.trail_pct, alert.trail_amount)
+    let hit = has_price && crossed(direction, price, line)
+    let room = if has_price { distance_pct(direction, price, line) } else { 0.0 }
+    let warn_pct = if alert.warn_pct > 0.0 { alert.warn_pct } else { 0.0 }
+    let warning = alert.warn_on && warn_pct > 0.0 && has_price && !hit && room <= warn_pct
 
     let latched = alert.latched
     let silenced = alert.silenced
@@ -126,7 +183,11 @@ pub fn evaluate_alert(alert: AlertIn, prices: Vec<PriceIn>, now_ms: u64, op: str
 
     let snoozed = latched && !silenced && snooze_until > now_ms
     let alarm = latched && !silenced && !snoozed
-    let severity = severity_of(latched && !silenced, silenced, has_price, room)
+    let severity = if warning && !(latched && !silenced) {
+        "WARNING"
+    } else {
+        severity_of(latched && !silenced, silenced, has_price, room)
+    }
     let state = if alarm {
         "ALARM_TRIGGERED"
     } else if snoozed {
@@ -135,8 +196,17 @@ pub fn evaluate_alert(alert: AlertIn, prices: Vec<PriceIn>, now_ms: u64, op: str
         "SILENCED"
     } else if latched {
         "ALARM_TRIGGERED"
+    } else if warning {
+        "WARNING"
     } else {
         "ARMED"
+    }
+    let tier = if alarm || (latched && !silenced) {
+        "BREACHED"
+    } else if warning {
+        "WARNING"
+    } else {
+        "SAFE"
     }
 
     let out = AlertOut {
@@ -149,7 +219,7 @@ pub fn evaluate_alert(alert: AlertIn, prices: Vec<PriceIn>, now_ms: u64, op: str
         has_price: has_price,
         distance_pct: room,
         severity: severity,
-        score: score_of(severity, room),
+        score: score_of(severity.clone(), room),
         crossed: hit,
         latched: latched,
         silenced: silenced,
@@ -160,7 +230,13 @@ pub fn evaluate_alert(alert: AlertIn, prices: Vec<PriceIn>, now_ms: u64, op: str
         snooze_until_ms: snooze_until,
         label: alert.label.clone(),
         note: alert.note.clone(),
-        message: ""
+        message: "",
+        warn_pct: warn_pct,
+        warning: warning,
+        trailing: alert.trailing,
+        effective_trigger: line,
+        peak_price: peak,
+        tier: tier
     }
     out.message = message_of(out)
     out

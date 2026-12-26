@@ -14,6 +14,9 @@ import {
   parseBinanceMarks,
   parseHyperliquidCtxs,
 } from "./market.mjs";
+import { formatNotify, normalizeAddress, parseClearinghouseState } from "./safety.mjs";
+import { createFeed } from "./server/feed.mjs";
+import { createWatcher, validWatchKey } from "./server/watcher.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, "public");
@@ -62,9 +65,9 @@ function readBody(req, limit = 256_000) {
   });
 }
 
-async function fetchJson(url, options = {}) {
+async function fetchJson(url, options = {}, timeoutMs = 8000) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, { cache: "no-store", ...options, signal: ctrl.signal });
     const text = await res.text();
@@ -197,6 +200,27 @@ async function runEngine(payload) {
   }
 }
 
+async function evaluateAlerts(alerts, prices, nowMs) {
+  const text = await runEngine({
+    op: "eval",
+    now_ms: nowMs,
+    snooze_ms: 300000,
+    ack_ids: [],
+    prices,
+    alerts,
+  });
+  const data = JSON.parse(text);
+  if (!data?.ok) throw new Error(data?.error || "engine failed");
+  return data.alerts || [];
+}
+
+const feed = createFeed({ loadMarket: market });
+const watcher = createWatcher({
+  getSnapshot: (source, basis) => feed.snapshot(source, basis),
+  evaluate: evaluateAlerts,
+  dispatch: dispatchNotify,
+});
+
 function loadState() {
   return memoryState;
 }
@@ -211,6 +235,7 @@ const MIME = {
   ".js": "text/javascript; charset=utf-8",
   ".svg": "image/svg+xml",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".ico": "image/x-icon",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -297,6 +322,50 @@ function allowWebhook(ip) {
   recent.push(now);
   webhookHits.set(ip, recent);
   return true;
+}
+
+async function loadHyperliquidPositions(address) {
+  const user = normalizeAddress(address);
+  if (!user) throw new Error("wallet address must be a public 0x address");
+  const res = await fetchJson("https://api.hyperliquid.xyz/info", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ type: "clearinghouseState", user }),
+  }, 5000);
+  if (!res.ok) throw new Error(`Hyperliquid clearinghouseState unavailable (${res.status})`);
+  return {
+    ok: true,
+    address: user,
+    positions: parseClearinghouseState(res.data),
+    fetched_at: Date.now(),
+  };
+}
+
+async function dispatchNotify(channel, config, payload) {
+  const formatted = formatNotify(channel, config, payload);
+  if (formatted.webhook || channel === "ntfy") {
+    await assertPublicWebhook(formatted.url);
+  } else {
+    const host = new URL(formatted.url).hostname;
+    if (channel === "telegram" && host !== "api.telegram.org") throw new Error("telegram host is not allowed");
+    if (channel === "pushover" && host !== "api.pushover.net") throw new Error("pushover host is not allowed");
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const res = await fetch(formatted.url, {
+      method: formatted.method,
+      redirect: "manual",
+      signal: ctrl.signal,
+      headers: formatted.headers,
+      body: formatted.body,
+    });
+    if (res.status >= 300 && res.status < 400) throw new Error("notify redirects are not followed");
+    if (!res.ok) throw new Error(`notify returned ${res.status}`);
+    return { ok: true, status: res.status, channel };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function forwardWebhook(rawUrl, payload) {
@@ -426,6 +495,50 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/hyperliquid/positions") {
+      const raw = await readBody(req, 4_000);
+      let body;
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        send(res, 400, { ok: false, error: "invalid json" });
+        return;
+      }
+      try {
+        send(res, 200, await loadHyperliquidPositions(body.address || body.user));
+      } catch (error) {
+        send(res, 400, { ok: false, error: error.message || "positions unavailable" });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/notify") {
+      const ip = req.socket.remoteAddress || "unknown";
+      if (!allowWebhook(ip)) {
+        send(res, 429, { ok: false, error: "notify rate limit" });
+        return;
+      }
+      const raw = await readBody(req, 8_000);
+      let body;
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        send(res, 400, { ok: false, error: "invalid json" });
+        return;
+      }
+      try {
+        const result = await dispatchNotify(
+          String(body.channel || ""),
+          body.config && typeof body.config === "object" ? body.config : {},
+          body.payload && typeof body.payload === "object" ? body.payload : {},
+        );
+        send(res, 200, result);
+      } catch (error) {
+        send(res, 400, { ok: false, error: error.message || "notify failed" });
+      }
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/api/webhook") {
       const ip = req.socket.remoteAddress || "unknown";
       if (!allowWebhook(ip)) {
@@ -446,6 +559,61 @@ const server = http.createServer(async (req, res) => {
       } catch (error) {
         send(res, 400, { ok: false, error: error.message || "webhook failed" });
       }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/watcher/status") {
+      send(res, 200, watcher.status());
+      return;
+    }
+
+    if (url.pathname === "/api/watcher/state" || url.pathname === "/api/watcher/disarm") {
+      const key = String(req.headers["x-flatline-watch-key"] || "");
+      if (!validWatchKey(key)) {
+        send(res, 401, { ok: false, error: "watch key required" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/watcher/state") {
+        const state = watcher.read(key);
+        send(res, 200, state || { ok: true, enabled: false, alerts: [], incidents: [], channels: {}, rules: {} });
+        return;
+      }
+      if (req.method === "PUT" && url.pathname === "/api/watcher/state") {
+        const raw = await readBody(req);
+        let body;
+        try {
+          body = JSON.parse(raw || "{}");
+        } catch {
+          send(res, 400, { ok: false, error: "invalid json" });
+          return;
+        }
+        try {
+          const saved = watcher.sync(key, body);
+          for (const alert of saved.alerts || []) feed.subscribeHl(alert.symbol);
+          send(res, 200, saved);
+        } catch (error) {
+          send(res, 400, { ok: false, error: error.message || "watch sync failed" });
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/watcher/disarm") {
+        const raw = await readBody(req, 4_000);
+        let body;
+        try {
+          body = JSON.parse(raw || "{}");
+        } catch {
+          send(res, 400, { ok: false, error: "invalid json" });
+          return;
+        }
+        const saved = watcher.disarm(key, { id: body.id, all: Boolean(body.all) });
+        if (!saved) {
+          send(res, 404, { ok: false, error: "watch not found" });
+          return;
+        }
+        send(res, 200, saved);
+        return;
+      }
+      send(res, 405, { ok: false, error: "method not allowed" });
       return;
     }
 
@@ -491,9 +659,11 @@ const server = http.createServer(async (req, res) => {
 
 const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (entry === fileURLToPath(import.meta.url)) {
-  server.listen(PORT, HOST, () => {
+  server.listen(PORT, HOST, async () => {
+    await feed.start().catch(() => {});
+    watcher.start();
     console.log(`FLATLINE listening on http://127.0.0.1:${PORT}`);
   });
 }
 
-export { binanceSymbol, coinFromBinance, server, assertPublicWebhook, isPrivateIp };
+export { binanceSymbol, coinFromBinance, server, assertPublicWebhook, isPrivateIp, loadHyperliquidPositions, watcher, feed };

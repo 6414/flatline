@@ -1,4 +1,11 @@
+import { fundingView } from "./safety.mjs";
+
 const SYMBOL_RE = /^[A-Za-z0-9:_-]{1,32}$/;
+
+function withFunding(quote, rate, source) {
+  const view = fundingView(rate, source);
+  return { ...quote, ...view, fundingRate: view.funding };
+}
 
 export function coinFromBinance(symbol) {
   if (!symbol.endsWith("USDT") || symbol.includes("_")) return null;
@@ -40,7 +47,7 @@ export function parseHyperliquidCtxs(payload) {
     const mark = finitePrice(ctx.markPx);
     const mid = finitePrice(ctx.midPx);
     if (mark == null && mid == null) continue;
-    quotes[name] = { mark, mid, last: null };
+    quotes[name] = withFunding({ mark, mid, last: null }, ctx.funding, "hyperliquid");
   }
   return quotes;
 }
@@ -52,7 +59,7 @@ export function parseBinanceMarks(rows) {
     const coin = coinFromBinance(String(row?.symbol || ""));
     const mark = finitePrice(row?.markPrice);
     if (!coin || !SYMBOL_RE.test(coin) || mark == null) continue;
-    quotes[coin] = { mark, mid: null, last: null };
+    quotes[coin] = withFunding({ mark, mid: null, last: null }, row?.lastFundingRate, "binance");
   }
   return quotes;
 }
@@ -78,6 +85,11 @@ export function mergeQuotes(...maps) {
         mark: quote.mark ?? prev.mark,
         mid: quote.mid ?? prev.mid,
         last: quote.last ?? prev.last,
+        funding: quote.funding ?? prev.funding ?? null,
+        fundingRate: quote.fundingRate ?? prev.fundingRate ?? quote.funding ?? prev.funding ?? null,
+        fundingHourly: quote.fundingHourly ?? prev.fundingHourly ?? null,
+        funding8h: quote.funding8h ?? prev.funding8h ?? null,
+        fundingAnnual: quote.fundingAnnual ?? prev.fundingAnnual ?? null,
       };
     }
   }
@@ -158,7 +170,7 @@ export function parseHyperliquidActiveAssetCtx(message) {
   const mark = finitePrice(ctx.markPx);
   const mid = finitePrice(ctx.midPx);
   if (mark == null && mid == null) return null;
-  return { symbol: coin, quote: { mark, mid, last: null } };
+  return { symbol: coin, quote: withFunding({ mark, mid, last: null }, ctx.funding, "hyperliquid") };
 }
 
 export function parseBinanceMarkPriceArr(payload) {
@@ -170,7 +182,7 @@ export function parseBinanceMarkPriceArr(payload) {
     const coin = coinFromBinance(String(row?.symbol || row?.s || ""));
     const mark = finitePrice(row?.markPrice ?? row?.p);
     if (!coin || !SYMBOL_RE.test(coin) || mark == null) continue;
-    quotes[coin] = { mark };
+    quotes[coin] = withFunding({ mark }, row?.r, "binance");
   }
   return quotes;
 }
@@ -201,9 +213,13 @@ export function acceptFresher(current = {}, incoming = {}) {
 
 export function applyQuotePatch(prev, patch) {
   const base = prev && typeof prev === "object" ? prev : { mark: null, mid: null, last: null };
-  return {
+  const next = {
     mark: Object.prototype.hasOwnProperty.call(patch || {}, "mark") ? patch.mark : base.mark ?? null,
     mid: Object.prototype.hasOwnProperty.call(patch || {}, "mid") ? patch.mid : base.mid ?? null,
     last: Object.prototype.hasOwnProperty.call(patch || {}, "last") ? patch.last : base.last ?? null,
   };
+  for (const key of ["funding", "fundingRate", "fundingHourly", "funding8h", "fundingAnnual"]) {
+    next[key] = Object.prototype.hasOwnProperty.call(patch || {}, key) ? patch[key] : base[key] ?? null;
+  }
+  return next;
 }

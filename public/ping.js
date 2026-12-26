@@ -98,12 +98,51 @@
       return { ok: true };
     }
 
+    async dispatch(channel, config, entry) {
+      let data = null;
+      try {
+        const res = await fetch("/api/notify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ channel, config, payload: entry }),
+        });
+        if (res.ok) data = await res.json().catch(() => null);
+        else if (res.status !== 404 && res.status !== 405) {
+          data = await res.json().catch(() => ({ ok: false, error: "notify failed" }));
+        }
+      } catch {
+        data = null;
+      }
+      if (data?.ok) return data;
+      if (channel === "webhook") return this.webhook(config.url, entry);
+      if (channel === "ntfy" && config.topicUrl) {
+        const headers = {
+          title: entry.title || "FLATLINE",
+          priority: entry.kind === "alarm" || entry.kind === "disconnect" ? "5" : entry.kind === "warning" ? "4" : "3",
+          "content-type": "text/plain; charset=utf-8",
+        };
+        if (config.token) headers.authorization = `Bearer ${config.token}`;
+        const res = await fetch(config.topicUrl, { method: "POST", headers, body: entry.body || entry.title });
+        if (!res.ok) return { ok: false, error: `ntfy returned ${res.status}` };
+        return { ok: true };
+      }
+      return data || { ok: false, error: "notify proxy unavailable" };
+    }
+
     async emit(settings, entry) {
       this.push(entry);
       if (settings.chime) this.chime().catch(() => {});
       if (settings.browser) this.notify(entry.title, entry.body).catch(() => {});
-      if (settings.webhook) return this.webhook(settings.webhook, entry).catch((error) => ({ ok: false, error: error.message }));
-      return { ok: true, skipped: true };
+      const jobs = [];
+      if (settings.webhook) jobs.push(this.webhook(settings.webhook, entry));
+      if (settings.telegram?.botToken && settings.telegram?.chatId) jobs.push(this.dispatch("telegram", settings.telegram, entry));
+      if (settings.ntfy?.topicUrl) jobs.push(this.dispatch("ntfy", settings.ntfy, entry));
+      if (settings.pushover?.appToken && settings.pushover?.userKey) jobs.push(this.dispatch("pushover", settings.pushover, entry));
+      if (!jobs.length) return { ok: true, skipped: true };
+      const results = await Promise.allSettled(jobs);
+      const failed = results.find((row) => row.status === "rejected" || row.value?.ok === false);
+      if (failed) return { ok: false, error: failed.reason?.message || failed.value?.error || "notify failed" };
+      return { ok: true };
     }
 
     async test(settings) {
@@ -145,13 +184,14 @@
         if (alert.symbol !== symbol || !alert.view) continue;
         const view = alert.view;
         const room = Number(view.distance_pct);
-        const inZone = Number.isFinite(room) && room > 0 && room <= settings.warningPct;
+        const line = Number(view.effective_trigger) || alert.trigger;
+        const inZone = Boolean(view.warning) || (Number.isFinite(room) && room > 0 && room <= settings.warningPct);
         const key = alert.id;
         if (settings.onWarning && inZone && !this.warnState[key]) {
           await this.emit(settings, {
             kind: "warning",
             title: `${symbol} entered the warning zone · ${basis}`,
-            body: `${symbol} ${basis} is ${room.toFixed(2)}% from ${alert.direction} ${alert.trigger}.${note}`,
+            body: `${symbol} ${basis} is ${room.toFixed(2)}% from ${alert.direction} ${line}.${note}`,
             symbol,
             price,
             basis,
@@ -163,7 +203,7 @@
           await this.emit(settings, {
             kind: "alarm",
             title: `${symbol} alarm triggered · ${basis}`,
-            body: `${symbol} ${basis} ${price} crossed ${alert.direction} ${alert.trigger}.${note}`,
+            body: `${symbol} ${basis} ${price} crossed ${alert.direction} ${Number(view.effective_trigger) || alert.trigger}.${note}`,
             symbol,
             price,
             basis,
