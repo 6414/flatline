@@ -20,7 +20,13 @@ priv fn sample_alert(id: str, symbol: str, direction: str, trigger: f64, latched
         latched: latched,
         silenced: false,
         snooze_until_ms: 0,
-        triggered_at_ms: 0
+        triggered_at_ms: 0,
+        warn_on: true,
+        warn_pct: 2.0,
+        trailing: false,
+        trail_pct: 2.0,
+        trail_amount: 0.0,
+        peak_price: 0.0
     }
 }
 

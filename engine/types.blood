@@ -19,6 +19,12 @@ pub struct AlertIn {
     silenced: bool = false
     snooze_until_ms: u64 = 0
     triggered_at_ms: u64 = 0
+    warn_on: bool = true
+    warn_pct: f64 = 2.0
+    trailing: bool = false
+    trail_pct: f64 = 2.0
+    trail_amount: f64 = 0.0
+    peak_price: f64 = 0.0
 }
 
 @derive(std.Json, Eq)
@@ -54,6 +60,12 @@ pub struct AlertOut {
     label: str = ""
     note: str = ""
     message: str = ""
+    warn_pct: f64 = 2.0
+    warning: bool = false
+    trailing: bool = false
+    effective_trigger: f64 = 0.0
+    peak_price: f64 = 0.0
+    tier: str = "SAFE"
 }
 
 @derive(std.Json, Eq)

@@ -2,5 +2,7 @@ node_modules/
 .blood/
 engine/.blood/
 data/
+desktop/dist/
+desktop/node_modules/
 *.log
 .DS_Store

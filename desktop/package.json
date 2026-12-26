@@ -1,0 +1,57 @@
+{
+  "name": "flatline-desktop",
+  "version": "0.2.0",
+  "private": true,
+  "description": "FLATLINE desktop alarm with menu-bar / system-tray watch",
+  "author": "6414",
+  "license": "MIT",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:mac": "electron-builder --mac dmg --arm64 --x64",
+    "dist:win": "electron-builder --win nsis",
+    "dist:linux": "electron-builder --linux AppImage"
+  },
+  "build": {
+    "appId": "cc.flatline.alarm",
+    "productName": "FLATLINE",
+    "copyright": "Copyright (c) 2026 6414",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "assets/**",
+      "package.json"
+    ],
+    "extraResources": [
+      { "from": "../local-server.mjs", "to": "app/local-server.mjs" },
+      { "from": "../market.mjs", "to": "app/market.mjs" },
+      { "from": "../safety.mjs", "to": "app/safety.mjs" },
+      { "from": "../server", "to": "app/server" },
+      { "from": "../public", "to": "app/public" },
+      { "from": "../engine", "to": "app/engine" },
+      { "from": "../engine", "to": "app/blood" }
+    ],
+    "mac": {
+      "category": "public.app-category.finance",
+      "icon": "assets/icon.png",
+      "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }]
+    },
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [{ "target": "nsis", "arch": ["x64"] }]
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "category": "Finance",
+      "target": ["AppImage"]
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  }
+}

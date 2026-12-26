@@ -169,7 +169,7 @@
       const colors = toneColors(tone);
       const values = rows.map((row) => row.price);
       if (Number.isFinite(price)) values.push(price);
-      for (const alert of lines) values.push(alert.trigger);
+      for (const alert of lines) values.push(alert.view?.effective_trigger || alert.trigger);
 
       this.drawGrid(ctx, box, width);
 
@@ -294,7 +294,8 @@
 
     drawTriggers(ctx, box, width, height, lines, price, yAt) {
       for (const alert of lines) {
-        const y = clamp(yAt(alert.trigger), box.top + 1, box.bottom - 1);
+        const line = alert.view?.effective_trigger || alert.trigger;
+        const y = clamp(yAt(line), box.top + 1, box.bottom - 1);
         ctx.setLineDash([4, 5]);
         ctx.strokeStyle = alert.direction === "ABOVE" ? "rgba(156, 203, 126, 0.85)" : "rgba(255, 66, 88, 0.9)";
         ctx.lineWidth = 1;
@@ -304,9 +305,11 @@
         ctx.stroke();
         ctx.setLineDash([]);
 
-        const awayPct = Number.isFinite(price) && alert.trigger ? Math.abs((price - alert.trigger) / alert.trigger) * 100 : null;
+        const awayPct = Number.isFinite(price) && line ? Math.abs((price - line) / line) * 100 : null;
         const away = Number.isFinite(awayPct) ? `${awayPct.toFixed(2)}% away` : "—";
-        const text = `TRIGGER  ${this.fmtPrice(alert.trigger)}  ${away}`;
+        const peak = alert.view?.peak_price;
+        const trail = alert.trailing && Number.isFinite(peak) && peak > 0 ? `  PEAK ${this.fmtPrice(peak)}` : "";
+        const text = `TRIGGER  ${this.fmtPrice(line)}  ${away}${trail}`;
         ctx.font = "10px 'OpenMono Kinky', monospace";
         const tw = ctx.measureText(text).width;
         const bw = tw + 12;
