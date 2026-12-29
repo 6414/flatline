@@ -27,6 +27,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install Linux AppImage dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse2t64 || sudo apt-get install -y --no-install-recommends libfuse2
       - name: Install desktop dependencies
         working-directory: desktop
         run: npm install
@@ -35,19 +40,50 @@ jobs:
         run: npm run ${{ matrix.script }}
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_LINK: ""
+          CSC_KEY_PASSWORD: ""
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: flatline-${{ matrix.os }}
+          if-no-files-found: error
           path: |
             desktop/dist/*.dmg
             desktop/dist/*.exe
             desktop/dist/*.AppImage
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
       - name: Attach installers to the GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: FLATLINE ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          body: |
+            - Real-time WebSocket mark/mid/last feed
+            - Two-stage + trailing alarms
+            - Wallet sync
+            - Wake lock + feed-lost alarm
+            - Escalating siren + hold-to-disarm
+            - Telegram/ntfy/Pushover/webhook alerts
+            - Funding & wick pings
+            - Incident log + presets
+            - 24/7 server watcher + PWA
+            - Desktop tray app
+
+            macOS and Windows builds are unsigned, so you may need to right-click > Open on Mac or click More info > Run anyway on Windows.
           files: |
-            desktop/dist/*.dmg
-            desktop/dist/*.exe
-            desktop/dist/*.AppImage
+            artifacts/*.dmg
+            artifacts/*.exe
+            artifacts/*.AppImage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

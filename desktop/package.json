@@ -1,6 +1,6 @@
 {
   "name": "flatline-desktop",
-  "version": "0.2.0",
+  "version": "2.0.0",
   "private": true,
   "description": "FLATLINE desktop alarm with menu-bar / system-tray watch",
   "author": "6414",
@@ -38,6 +38,10 @@
     "mac": {
       "category": "public.app-category.finance",
       "icon": "assets/icon.png",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "notarize": false,
       "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }]
     },
     "win": {
